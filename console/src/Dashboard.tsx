@@ -31,7 +31,7 @@ export function Status({ value }: { value: string }) {
   const tone = value === 'incident.completed' || value === 'COMMITTED' ? 'good'
     : value === 'incident.denied' || value.includes('REJECTED') ? 'warn'
     : value.includes('failed') || value.includes('FAIL') || value === 'ROLLED_BACK' ? 'bad' : 'muted'
-  return <span className={`pill ${tone}`}><i />{value === 'UNKNOWN' ? 'Unknown' : label(value)}</span>
+  return <span className={`pill ${tone}`}><i />{value === 'UNKNOWN' ? 'Unknown' : label(value).toLowerCase()}</span>
 }
 
 export function Dashboard({ navigate }: { navigate: (path: string) => void }) {

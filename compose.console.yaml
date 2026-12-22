@@ -1,5 +1,6 @@
 services:
   console:
+    user: "${CAUSALATCH_CONSOLE_UID:-65532}:${CAUSALATCH_CONSOLE_GID:-65532}"
     build:
       context: .
       dockerfile: Dockerfile.console

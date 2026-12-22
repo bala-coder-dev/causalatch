@@ -10,18 +10,18 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "lucide-react": "0.577.0",
     "react": "19.2.4",
-    "react-dom": "19.2.4",
-    "lucide-react": "0.577.0"
+    "react-dom": "19.2.4"
   },
   "devDependencies": {
     "@playwright/test": "1.58.2",
     "@testing-library/react": "16.3.2",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
-    "jsdom": "26.1.0",
+    "jsdom": "31.3.0",
     "typescript": "5.9.3",
-    "vite": "7.3.1",
-    "vitest": "3.2.6"
+    "vite": "7.3.8",
+    "vitest": "5.1.2"
   }
 }

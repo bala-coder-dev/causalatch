@@ -114,6 +114,41 @@ go test ./internal/replay -run '^$' -bench '^BenchmarkInvestigation$' -benchmem
 
 See [Phase 3 architecture and limits](PHASE3.md) for data ownership and verification semantics.
 
+## Investigation console
+
+Start the authenticated console and its Docker dependencies from the repository root. Use a disposable checkout for the synthetic demonstrations if your regular bbolt store contains genuine incidents.
+
+```powershell
+$env:CAUSALATCH_CONSOLE_PASSWORD = Read-Host 'Choose an operator passphrase, at least 16 bytes' -MaskInput
+$env:CAUSALATCH_DEMO_MANIFEST = Join-Path (Get-Location) 'data/console-demo.json'
+$env:OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = 'http://127.0.0.1:4318/v1/traces'
+docker compose -f compose.yaml -f compose.console.yaml up -d --build --wait
+go test -count=1 -v . -run '^TestSeedConsoleDemo$'
+Get-Content -Raw $env:CAUSALATCH_DEMO_MANIFEST
+```
+
+Open [the console](http://127.0.0.1:8090) and sign in. The fixture manifest identifies the verified, denied, failed, incomplete, and delayed-telemetry runs. Open the verified run from the dashboard and select its commit node. Switch to Timeline, filter for `verified`, and follow the evidence button to the recorded mutation stages. Explanation links back to its supporting events. The fixture includes a retry. The incomplete fixture has a recorded execution with a missing commit and remains unknown.
+
+To demonstrate live arrival, open the `late` run and publish its saved telemetry after the console shows telemetry missing:
+
+```powershell
+go test -count=1 -v . -run '^TestPublishConsoleLateTelemetry$'
+```
+
+The next visible-page poll updates telemetry and relationships without modifying the incident. The browser tests reproduce this flow. Seed fresh runs before repeating a test that expects late telemetry.
+
+```powershell
+npm --prefix console ci
+npm --prefix console test
+npm --prefix console run build
+Push-Location console
+npx playwright install chromium
+npm run test:e2e
+Pop-Location
+```
+
+The frontend tests require Node 22.22.2 or newer in the Node 22 line, Node 24.15+ in the Node 24 line, or Node 26+. The browser tests read the synthetic manifest and console password from the process environment. On Linux set `CAUSALATCH_CONSOLE_UID` and `CAUSALATCH_CONSOLE_GID` to the owner of the local bbolt file before starting Compose. Use the exact public HTTPS origin in `CAUSALATCH_CONSOLE_ORIGIN` behind a TLS reverse proxy that preserves Host. Read [console security and deployment limits](PHASE4.md) before sharing a deployment.
+
 ## Related work
 
 Agent observability and replay are established categories. See [AgentMesh](https://github.com/raghuece455/AgentMesh), [AgentTrace](https://github.com/jimmybentley/AgentTrace), and [TraceBloom](https://github.com/hugo-vicente11/TraceBloom). CausaLatch develops its own write evidence model and controlled comparison fixture.

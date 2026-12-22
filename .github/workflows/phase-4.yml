@@ -1,0 +1,67 @@
+name: Console CI
+
+on:
+  push:
+    branches: [phase-4/investigation-console, main]
+  pull_request:
+    branches: [phase-3/causal-reconstruction, main]
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.2'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Backend checks
+        run: |
+          test -z "$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          go test -count=1 ./...
+          go vet ./...
+          go mod verify
+      - name: Frontend checks
+        working-directory: console
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Configure disposable demo
+        run: |
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "CAUSALATCH_CONSOLE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_CONSOLE_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_CONSOLE_GID=$(id -g)" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_DEMO_MANIFEST=$PWD/data/console-demo.json" >> "$GITHUB_ENV"
+          echo "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces" >> "$GITHUB_ENV"
+      - name: Start Compose and seed demo
+        run: |
+          mkdir -p data
+          docker compose -f compose.yaml -f compose.console.yaml up -d --build --wait --wait-timeout 120
+          curl --fail --silent --retry 15 --retry-connrefused http://127.0.0.1:13133/
+          curl --fail --silent --retry 15 --retry-connrefused http://127.0.0.1:8090/
+          go test -count=1 -v . -run '^TestSeedConsoleDemo$'
+      - name: Live backend regression tests
+        env:
+          CAUSALATCH_INTEGRATION: '1'
+        run: go test -p 1 -count=1 -v ./... -run '^TestCompose(Pipeline|Investigation)$'
+      - name: Browser investigation and scale tests
+        working-directory: console
+        run: npm run test:e2e
+      - name: Service diagnostics
+        if: failure()
+        run: docker compose -f compose.yaml -f compose.console.yaml logs --no-color --tail 50
+      - name: Stop disposable stack
+        if: always()
+        run: docker compose -f compose.yaml -f compose.console.yaml down --volumes

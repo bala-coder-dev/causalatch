@@ -76,8 +76,8 @@ export function CausalGraph({ graph, selected, select }: {
   const missing=useMemo(()=>new Set(graph.issues.filter(i=>i.code.startsWith('missing_')).map(i=>i.node)),[graph.issues])
   function grab(e:PointerEvent<SVGSVGElement>) {
     if ((e.target as Element).closest('[role="button"]'))return
-    const width=svg.current?.getBoundingClientRect().width??rendered.width
-    dragging.current={x:e.clientX,y:e.clientY,startX:offset.x,startY:offset.y,ratio:rendered.width/width}
+    const scale=svg.current?.getScreenCTM()?.a||1
+    dragging.current={x:e.clientX,y:e.clientY,startX:offset.x,startY:offset.y,ratio:1/scale}
     e.currentTarget.setPointerCapture(e.pointerId)
   }
   function move(e:PointerEvent<SVGSVGElement>) {

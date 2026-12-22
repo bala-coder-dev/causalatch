@@ -17,7 +17,7 @@ export function Explanation({ incident, open, evidence }: {incident:Incident;ope
     <div className="panel-pad explain-grid">
       <article><h3>Outcome provenance</h3><p>{label(e.confidence)} · {e.complete?'Terminal evidence available':'Reconstruction incomplete'}</p>
         {e.terminalEvidence&&<button className="link-row" onClick={()=>open(e.terminalEvidence!)}>Inspect terminal evidence</button>}
-        {e.mutations.map(m=><div className="outcome-row" key={m.request}><Status value={m.outcome}/><button className="text-button" onClick={()=>evidence(m.request)}>View mutation stages</button></div>)}
+        {e.mutations.slice(0,limit).map(m=><div className="outcome-row" key={m.request}><Status value={m.outcome}/><button className="text-button" onClick={()=>evidence(m.request)}>View mutation stages</button></div>)}
       </article>
       <article><h3>Deadline decisions</h3>{e.deadlineDecisions.length
         ? e.deadlineDecisions.slice(0,limit).map(s=><StageRow key={s.evidence} stage={s} time={nodes.get(s.evidence)?.startNs} open={open}/>)
@@ -37,7 +37,7 @@ export function Explanation({ incident, open, evidence }: {incident:Incident;ope
             {issue.related&&<code>{issue.related}</code>}
           </div>)}
       </article>
-      {Math.max(failures.length+e.retries.length,e.issues.length,e.dependencies.length,e.deadlineDecisions.length)>12&&
+      {Math.max(failures.length+e.retries.length,e.issues.length,e.dependencies.length,e.deadlineDecisions.length,e.mutations.length)>12&&
         <button className="button" onClick={()=>setExpanded(!expanded)}>{expanded?'Show fewer supporting records':'Show up to 60 supporting records per section'}</button>}
     </div>
   </section>

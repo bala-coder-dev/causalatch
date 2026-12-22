@@ -48,3 +48,26 @@ func TestInvestigationAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestConditionalIncidentAndSummary(t *testing.T) {
+	endpoint := "/api/v1/incidents/" + sampleRun
+	handler := Engine{Runtime: runtimeFixture{}}.Handler()
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, endpoint, nil))
+	etag := first.Header().Get("ETag")
+	if first.Code != 200 || etag == "" {
+		t.Fatal("snapshot validator missing")
+	}
+	next := httptest.NewRequest(http.MethodGet, endpoint, nil)
+	next.Header.Set("If-None-Match", etag)
+	cached := httptest.NewRecorder()
+	handler.ServeHTTP(cached, next)
+	if cached.Code != 304 || cached.Body.Len() != 0 {
+		t.Fatal("snapshot should be unchanged", cached.Code)
+	}
+	summary := httptest.NewRecorder()
+	handler.ServeHTTP(summary, httptest.NewRequest(http.MethodGet, endpoint+"/summary", nil))
+	if summary.Code != 200 || strings.Contains(summary.Body.String(), "graph") || !strings.Contains(summary.Body.String(), `"events":1`) {
+		t.Fatal("expected a bounded summary response", summary.Code)
+	}
+}

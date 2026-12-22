@@ -10,6 +10,7 @@ export function Timeline({ nodes, selected, select, inspect }: {
   const [page,setPage]=useState(0)
   const rows=useMemo(()=>nodes.filter(n=>(!source||n.source===source)&&(!failed||n.failed)&&
     `${n.id} ${label(n.kind)}`.toLowerCase().includes(filter.toLowerCase())),[nodes,source,failed,filter])
+  const selectedIndex=rows.findIndex(n=>n.id===selected)
   const size=50
   const bounded=Math.min(page,Math.max(0,Math.ceil(rows.length/size)-1))
   const visible=rows.slice(bounded*size,(bounded+1)*size)
@@ -20,6 +21,7 @@ export function Timeline({ nodes, selected, select, inspect }: {
       <select aria-label="Timeline source" value={source} onChange={e=>{setSource(e.target.value);setPage(0)}}>
         <option value="">All sources</option><option value="bbolt">Runtime records</option><option value="otel">Telemetry spans</option>
       </select>
+      {selectedIndex>=0&&Math.floor(selectedIndex/size)!==bounded&&<button className="button" onClick={()=>setPage(Math.floor(selectedIndex/size))}>Jump to selection</button>}
       <label className="subtle"><input type="checkbox" checked={failed} onChange={e=>{setFailed(e.target.checked);setPage(0)}}/> Failures only</label>
     </div>
     {!visible.length?<p className="empty">No matching timeline events.</p>:

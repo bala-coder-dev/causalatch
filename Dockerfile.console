@@ -1,4 +1,4 @@
-FROM node:22.22.0-alpine AS web
+FROM node:22.22.2-alpine AS web
 WORKDIR /src
 COPY console/package*.json ./
 RUN npm ci --no-fund --no-audit
