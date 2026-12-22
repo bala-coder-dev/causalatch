@@ -32,7 +32,10 @@ func runtimeTracer(ctx context.Context, protocol string) (*sdk.TracerProvider, e
 	if err != nil {
 		return nil, err
 	}
-	return sdk.NewTracerProvider(sdk.WithBatcher(exporter), sdk.WithResource(
+	limits := sdk.NewSpanLimits()
+	// This tracer exports the finite synthetic incident graph. Keep all of its dependency edges.
+	limits.LinkCountLimit = -1
+	return sdk.NewTracerProvider(sdk.WithBatcher(exporter), sdk.WithRawSpanLimits(limits), sdk.WithResource(
 		resource.NewSchemaless(attribute.String("service.name", "causalatch-runtime")),
 	)), nil
 }
@@ -48,6 +51,8 @@ func startIncidentSpan(ctx context.Context, tracer trace.Tracer, id string, star
 // Evidence spans describe durable points. Execution spans carry measured durations.
 func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 	parents := map[string]context.Context{"incident": ctx}
+	spans := map[string]trace.Span{"incident": trace.SpanFromContext(ctx)}
+	var created []Record
 	ordered := slices.Clone(replay.Records)
 	slices.SortFunc(ordered, func(a, b Record) int {
 		return cmp.Or(cmp.Compare(a.At, b.At), cmp.Compare(a.Sequence, b.Sequence), cmp.Compare(a.ID, b.ID))
@@ -87,6 +92,8 @@ func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 			attribute.Bool("causalatch.evidence_point", true),
 		))
 		parents[record.ID] = next
+		spans[record.ID] = span
+		created = append(created, record)
 		if name == "execute_tool" {
 			span.SetAttributes(attribute.String("gen_ai.operation.name", name), attribute.String("gen_ai.tool.name", "ticket_lookup"))
 		}
@@ -100,10 +107,34 @@ func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 			span.SetStatus(codes.Error, "")
 		}
 		span.AddEvent(record.Kind, trace.WithTimestamp(at))
-		span.End(trace.WithTimestamp(at))
 	}
 	for _, record := range ordered {
 		emit(record)
+	}
+	// Resolve links only after every record has a real span context. Dependencies
+	// can point forward in time or form cycles without affecting parent traversal.
+	for _, record := range ordered {
+		if len(record.WaitFor) == 0 {
+			continue
+		}
+		span := spans[record.ID]
+		seen := make(map[string]struct{}, len(record.WaitFor))
+		for _, id := range record.WaitFor {
+			if _, duplicate := seen[id]; duplicate {
+				continue
+			}
+			seen[id] = struct{}{}
+			target, exists := spans[id]
+			if _, recordExists := records[id]; !recordExists || !exists || id == record.ID {
+				continue
+			}
+			if targetContext := target.SpanContext(); targetContext.IsValid() {
+				span.AddLink(trace.Link{SpanContext: targetContext})
+			}
+		}
+	}
+	for _, record := range created {
+		spans[record.ID].End(trace.WithTimestamp(time.UnixMilli(record.At)))
 	}
 }
 

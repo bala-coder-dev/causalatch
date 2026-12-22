@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -44,5 +45,88 @@ func TestHistoricalEvidenceTiming(t *testing.T) {
 	envelope := spans[3]
 	if !envelope.StartTime().Equal(at) || !envelope.EndTime().Equal(end) || len(envelope.Events()) != 1 || !envelope.Events()[0].Time.Equal(at) {
 		t.Fatal("runtime envelope must bound persisted evidence and exclude export")
+	}
+}
+
+func TestRuntimeDependencyLinks(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "incident.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdk.NewTracerProvider(sdk.WithSpanProcessor(recorder))
+	tracer := provider.Tracer("causalatch/runtime")
+	clock := instantClock()
+	ctx, root := startIncidentSpan(t.Context(), tracer, "run", clock.now())
+	if err := runIncident(ctx, db, "run", time.Minute, clock); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := snapshot(db, "run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	traceEvidence(ctx, tracer, replay)
+	root.End(trace.WithTimestamp(clock.now()))
+
+	spans := evidenceByRecord(recorder.Ended())
+	for _, test := range []struct {
+		id, parent string
+		targets    []string
+	}{
+		{"triage", "incident", []string{"shared-mcp"}},
+		{"routing", "incident", []string{"shared-mcp"}},
+		{"lookup-1", "triage", []string{"shared-mcp"}},
+		{"lookup-2", "lookup-retry", []string{"shared-mcp"}},
+		{"routing-lookup", "routing", []string{"shared-mcp"}},
+		{"join", "incident", []string{"lookup-finished", "routing-finished"}},
+	} {
+		assertEvidenceEdges(t, spans, test.id, test.parent, test.targets)
+	}
+}
+
+func TestDependencyReferenceHandling(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdk.NewTracerProvider(sdk.WithSpanProcessor(recorder))
+	tracer := provider.Tracer("causalatch/runtime")
+	at := time.Now().Truncate(time.Millisecond)
+	ctx, root := startIncidentSpan(t.Context(), tracer, "run", at)
+	traceEvidence(ctx, tracer, Snapshot{ID: "run", Records: []Record{
+		{ID: "incident", At: at.UnixMilli()},
+		{ID: "a", Parent: "incident", At: at.UnixMilli(), Sequence: 1, WaitFor: []string{"missing", "b", "a", "b"}},
+		{ID: "b", Parent: "a", At: at.Add(time.Millisecond).UnixMilli(), Sequence: 2, WaitFor: []string{"a"}},
+	}})
+	root.End(trace.WithTimestamp(at.Add(time.Millisecond)))
+	spans := evidenceByRecord(recorder.Ended())
+	assertEvidenceEdges(t, spans, "a", "incident", []string{"b"})
+	assertEvidenceEdges(t, spans, "b", "a", []string{"a"})
+}
+
+func evidenceByRecord(spans []sdk.ReadOnlySpan) map[string]sdk.ReadOnlySpan {
+	result := make(map[string]sdk.ReadOnlySpan)
+	for _, span := range spans {
+		for _, attr := range span.Attributes() {
+			if attr.Key == "causalatch.record_id" {
+				result[attr.Value.AsString()] = span
+			}
+		}
+	}
+	return result
+}
+
+func assertEvidenceEdges(t *testing.T, spans map[string]sdk.ReadOnlySpan, id, parent string, targets []string) {
+	t.Helper()
+	span, ancestor := spans[id], spans[parent]
+	if span == nil || ancestor == nil || !span.Parent().Equal(ancestor.SpanContext()) {
+		t.Fatalf("%s: expected parent %s", id, parent)
+	}
+	links := span.Links()
+	if len(links) != len(targets) {
+		t.Fatalf("%s: got %d links, want %v", id, len(links), targets)
+	}
+	for i, target := range targets {
+		if spans[target] == nil || !links[i].SpanContext.IsValid() || !links[i].SpanContext.Equal(spans[target].SpanContext()) {
+			t.Fatalf("%s: link %d should point to %s", id, i, target)
+		}
 	}
 }

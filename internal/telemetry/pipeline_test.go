@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -268,5 +269,95 @@ func TestComposePipeline(t *testing.T) {
 				t.Fatalf("incident query count: %s", count)
 			}
 		})
+	}
+	t.Run("runtime_links", testRuntimeLinksInClickHouse)
+
+}
+
+func testRuntimeLinksInClickHouse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "run", ".", "-db", filepath.Join(t.TempDir(), "runtime.db"), "-telemetry", "http")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(), "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces")
+	output, err := cmd.Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Log(string(exit.Stderr))
+		}
+		t.Fatal("run incident:", err)
+	}
+	var result struct {
+		TicketVersion int
+		Replay        struct{ ID string }
+	}
+	if err := json.Unmarshal(output, &result); err != nil || result.TicketVersion != 2 || !runIdentifier(result.Replay.ID) {
+		t.Fatalf("unexpected runtime result: version=%d err=%v", result.TicketVersion, err)
+	}
+
+	type linkedSpan struct {
+		RecordID string   `json:"record_id"`
+		SpanID   string   `json:"span_id"`
+		TraceID  string   `json:"trace_id"`
+		ParentID string   `json:"parent_span_id"`
+		Targets  []string `json:"targets"`
+	}
+	var spans map[string]linkedSpan
+	for {
+		query := exec.CommandContext(ctx, "docker", "compose", "exec", "-T", "clickhouse", "clickhouse-client", "--query",
+			"SELECT record_id, span_id, trace_id, parent_span_id, arrayMap(link -> concat(link.trace_id, ':', link.span_id), links) AS targets FROM causalatch.spans FINAL WHERE run_id = '"+result.Replay.ID+"' AND record_id != '' FORMAT JSONEachRow")
+		query.Dir = cmd.Dir
+		out, err := query.CombinedOutput()
+		if err != nil {
+			t.Fatalf("query runtime spans: %v: %s", err, out)
+		}
+		spans = make(map[string]linkedSpan)
+		decoder := json.NewDecoder(bytes.NewReader(out))
+		for {
+			var row linkedSpan
+			err := decoder.Decode(&row)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			spans[row.RecordID] = row
+		}
+		if _, verified := spans["verified"]; verified {
+			if _, root := spans["incident"]; root {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("runtime spans did not reach ClickHouse")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	for _, test := range []struct {
+		id, parent string
+		targets    []string
+	}{
+		{"triage", "incident", []string{"shared-mcp"}},
+		{"routing", "incident", []string{"shared-mcp"}},
+		{"lookup-1", "triage", []string{"shared-mcp"}},
+		{"lookup-2", "lookup-retry", []string{"shared-mcp"}},
+		{"routing-lookup", "routing", []string{"shared-mcp"}},
+		{"join", "incident", []string{"lookup-finished", "routing-finished"}},
+	} {
+		span, parent := spans[test.id], spans[test.parent]
+		if parent.SpanID == "" || span.ParentID != parent.SpanID || span.TraceID != parent.TraceID {
+			t.Fatalf("%s: expected parent %s", test.id, test.parent)
+		}
+		if len(span.Targets) != len(test.targets) {
+			t.Fatalf("%s: got %d links, want %v", test.id, len(span.Targets), test.targets)
+		}
+		for i, id := range test.targets {
+			target := spans[id]
+			if target.SpanID == "" || span.Targets[i] != target.TraceID+":"+target.SpanID {
+				t.Fatalf("%s: link %d should point to %s", test.id, i, id)
+			}
+		}
 	}
 }
