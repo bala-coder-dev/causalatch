@@ -3,9 +3,7 @@ package replay
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
-	"strings"
 )
 
 const MaxEvidence = 20000
@@ -54,20 +52,35 @@ type RuntimeEvidence struct {
 	Conflict      bool
 }
 
+// Incident returns a caller-owned evidence snapshot. The reader must not mutate it after return.
 type RuntimeReader interface {
 	Incident(context.Context, string) (RuntimeEvidence, error)
 	RunIDs(context.Context, string, int) ([]string, error)
 }
 
+type RunPage struct {
+	IDs          []string
+	Total        int
+	TotalAtLeast bool
+}
+
+// SpanReader returns caller-owned snapshots. The reader must not mutate them after return.
 type SpanReader interface {
 	ByRun(context.Context, string) ([]Span, error)
 	ByTrace(context.Context, string) ([]Span, error)
 }
 
 func ValidID(value string, size int) bool {
-	if len(value) != 2*size || strings.ToLower(value) != value || strings.Trim(value, "0") == "" {
+	if len(value) != 2*size {
 		return false
 	}
-	_, err := hex.DecodeString(value)
-	return err == nil
+	nonzero := false
+	for i := range len(value) {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+		nonzero = nonzero || c != '0'
+	}
+	return nonzero
 }

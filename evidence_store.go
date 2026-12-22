@@ -104,10 +104,19 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 }
 
 func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]string, error) {
+	page, err := r.runPage(ctx, after, limit, false)
+	return page.IDs, err
+}
+
+func (r incidentReader) RunPage(ctx context.Context, after string, limit int) (replay.RunPage, error) {
+	return r.runPage(ctx, after, limit, true)
+}
+
+func (r incidentReader) runPage(ctx context.Context, after string, limit int, withTotal bool) (replay.RunPage, error) {
 	if limit < 1 || limit > 100 {
-		return nil, replay.ErrLimit
+		return replay.RunPage{}, replay.ErrLimit
 	}
-	ids := make([]string, 0, limit)
+	page := replay.RunPage{IDs: make([]string, 0, limit)}
 	err := r.view(ctx, func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
 		if bucket == nil {
@@ -118,31 +127,17 @@ func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]
 		if string(key) == after && key != nil {
 			key, _ = cursor.Next()
 		}
-		for ; key != nil && len(ids) < limit; key, _ = cursor.Next() {
+		for ; key != nil && len(page.IDs) < limit; key, _ = cursor.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if id := string(key); replay.ValidID(id, 16) {
-				ids = append(ids, id)
+				page.IDs = append(page.IDs, id)
 			}
 		}
-		return nil
-	})
-	if errors.Is(err, replay.ErrNotFound) {
-		err = nil
-	}
-	return ids, err
-}
-
-func (r incidentReader) CountRuns(ctx context.Context) (int, bool, error) {
-	count := 0
-	capped := false
-	err := r.view(ctx, func(tx *bolt.Tx) error {
-		bucket := tx.Bucket(recordsBucket)
-		if bucket == nil {
+		if !withTotal {
 			return nil
 		}
-		cursor := bucket.Cursor()
 		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -150,16 +145,16 @@ func (r incidentReader) CountRuns(ctx context.Context) (int, bool, error) {
 			if !replay.ValidID(string(key), 16) {
 				continue
 			}
-			if count == replay.MaxEvidence {
-				capped = true
+			if page.Total == replay.MaxEvidence {
+				page.TotalAtLeast = true
 				break
 			}
-			count++
+			page.Total++
 		}
 		return nil
 	})
 	if errors.Is(err, replay.ErrNotFound) {
 		err = nil
 	}
-	return count, capped, err
+	return page, err
 }

@@ -61,11 +61,15 @@ func TestPhase5DatabaseRestart(t *testing.T) {
 	server := httptest.NewServer(engine.Handler())
 	defer server.Close()
 
-	fetch := func(wantTelemetry string) []byte {
+	endpoint := server.URL + "/api/v1/incidents/" + run
+	fetch := func(wantTelemetry, validator string) ([]byte, string) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/v1/incidents/"+run, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if validator != "" {
+			req.Header.Set("If-None-Match", validator)
 		}
 		response, err := client.Do(req)
 		if err != nil {
@@ -80,12 +84,15 @@ func TestPhase5DatabaseRestart(t *testing.T) {
 		if result.Explanation.TelemetryEvidence != wantTelemetry {
 			t.Fatalf("wanted %s, got %s", wantTelemetry, result.Explanation.TelemetryEvidence)
 		}
+		if wantTelemetry == "unavailable" && result.Explanation.Complete {
+			t.Fatal("telemetry outage incorrectly marked as complete")
+		}
 		if len(result.Explanation.Mutations) != 1 || !result.Explanation.Mutations[0].Verified || result.Explanation.Mutations[0].Outcome != "COMMITTED" {
 			t.Fatal("lost authoritative verified commit")
 		}
-		return data
+		return data, response.Header.Get("ETag")
 	}
-	before := fetch("present")
+	before, beforeTag := fetch("present", "")
 	stopped := false
 	defer func() {
 		if stopped {
@@ -96,7 +103,7 @@ func TestPhase5DatabaseRestart(t *testing.T) {
 	}()
 	docker(ctx, "stop", "--time", "5", name)
 	stopped = true
-	fetch("unavailable")
+	_, outageTag := fetch("unavailable", beforeTag)
 	docker(ctx, "start", name)
 	stopped = false
 	for {
@@ -117,8 +124,11 @@ func TestPhase5DatabaseRestart(t *testing.T) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	after := fetch("present")
-	if string(before) != string(after) {
+	after, afterTag := fetch("present", outageTag)
+	if string(before) != string(after) || beforeTag == "" || beforeTag != afterTag {
 		t.Fatal("restart changed deterministic replay")
+	}
+	if _, size := requestAPI(t, ctx, client, endpoint, beforeTag, http.StatusNotModified); size != 0 {
+		t.Fatal("unchanged poll returned a response body")
 	}
 }

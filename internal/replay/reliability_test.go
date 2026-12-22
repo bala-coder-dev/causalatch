@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -45,6 +46,18 @@ func TestReplayBoundsDependencyFanout(t *testing.T) {
 	}
 }
 
+func TestReplayEnforcesSourceRowBoundary(t *testing.T) {
+	spans := make(benchmarkSpans, MaxEvidence+1)
+	engine := Engine{Runtime: runtimeFixture{}, Telemetry: spans[:MaxEvidence]}
+	if _, err := engine.load(t.Context(), sampleRun); err != nil {
+		t.Fatalf("exact limit rejected: %v", err)
+	}
+	engine.Telemetry = spans
+	if _, err := engine.load(t.Context(), sampleRun); !errors.Is(err, ErrLimit) {
+		t.Fatalf("over-limit result accepted: %v", err)
+	}
+}
+
 func TestReplayStorageFailureBoundaries(t *testing.T) {
 	opaque := errors.New("private storage error")
 	for _, tc := range []struct {
@@ -74,13 +87,15 @@ func TestReplayStorageFailureBoundaries(t *testing.T) {
 type blockingRuntime struct{ entered chan struct{} }
 
 func (r blockingRuntime) RunIDs(ctx context.Context, _ string, _ int) ([]string, error) {
-	r.entered <- struct{}{}
-	<-ctx.Done()
-	return nil, ctx.Err()
+	_, err := r.Incident(ctx, "")
+	return nil, err
 }
 func (r blockingRuntime) Incident(ctx context.Context, _ string) (RuntimeEvidence, error) {
-	r.entered <- struct{}{}
-	<-ctx.Done()
+	select {
+	case r.entered <- struct{}{}:
+		<-ctx.Done()
+	case <-ctx.Done():
+	}
 	return RuntimeEvidence{}, ctx.Err()
 }
 
@@ -115,13 +130,19 @@ func TestBackpressureAndCancellationReleaseSlots(t *testing.T) {
 		finished = append(finished, done)
 		wait(entered)
 	}
-	busy := httptest.NewRecorder()
 	overflow, cancelOverflow := context.WithTimeout(t.Context(), time.Second)
 	defer cancelOverflow()
-	handler.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil).WithContext(overflow))
-	if busy.Code != 503 {
-		t.Fatal("expected bounded overload", busy.Code)
+	var group sync.WaitGroup
+	for range 32 {
+		group.Go(func() {
+			busy := httptest.NewRecorder()
+			handler.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil).WithContext(overflow))
+			if busy.Code != 503 {
+				t.Error("expected bounded overload", busy.Code)
+			}
+		})
 	}
+	group.Wait()
 	select {
 	case <-entered:
 		t.Fatal("overload reached the reader")

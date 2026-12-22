@@ -191,8 +191,14 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 			graph.Issues = append(graph.Issues, Issue{"incomplete_mutation_evidence", m.Request, ""})
 		}
 	}
+	for _, issue := range graph.Issues {
+		switch issue.Code {
+		case "missing_runtime_parent", "missing_runtime_wait", "missing_span_parent", "invalid_parent_cycle", "conflicting_span_identity":
+			explanation.Complete = false
+		}
+	}
 	if len(graph.Edges) > previousEdges {
-		slices.SortFunc(graph.Edges, func(a, b Edge) int { return cmp.Compare(a.ID, b.ID) })
+		slices.SortFunc(graph.Edges, compareEdge)
 	}
 	slices.SortFunc(graph.Issues, func(a, b Issue) int {
 		return cmp.Or(cmp.Compare(a.Code, b.Code), cmp.Compare(a.Node, b.Node), cmp.Compare(a.Related, b.Related))

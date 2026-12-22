@@ -27,8 +27,14 @@ func TestGraphRelationships(t *testing.T) {
 		{"span_link|span:trace:child|span:trace:parent", "span:trace:child", "span:trace:parent", "span_link", "otel"},
 		{"correlation|span:trace:child|record:left", "span:trace:child", "record:left", "correlation", "otel_claim"},
 	} {
-		if !slices.Contains(graph.Edges, edge) {
-			t.Errorf("missing edge: %+v", edge)
+		count := 0
+		for _, candidate := range graph.Edges {
+			if candidate == edge {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("expected exactly one edge, got %d: %+v", count, edge)
 		}
 	}
 	if len(graph.Nodes) != 7 {
@@ -50,6 +56,9 @@ func TestGraphConflictsAndLateArrival(t *testing.T) {
 	changed := s
 	changed.EndNS = 5
 	before := combine(RuntimeEvidence{Records: records}, []Span{s, changed})
+	if slices.ContainsFunc(before.Edges, func(edge Edge) bool { return edge.Kind == "runtime_parent" }) {
+		t.Fatal("cyclic parent edge was retained")
+	}
 	for _, issue := range []Issue{
 		{"invalid_parent_cycle", "record:a", "record:b"},
 		{"invalid_parent_cycle", "record:b", "record:a"},

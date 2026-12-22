@@ -90,3 +90,32 @@ func TestPhase6ProcessCrashPreservesCommittedEvidence(t *testing.T) {
 		t.Fatalf("previous commit no longer verified: %+v, %v", view.Explanation, err)
 	}
 }
+
+func TestPhase6PageAndCorruptRuntimeSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "read.db")
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRun := "2234567890abcdef1234567890abcdef"
+	err = db.Update(func(tx *bolt.Tx) error {
+		for _, id := range []string{crashRun, otherRun, "ignored"} {
+			if err := putRecord(tx, Record{Run: id, ID: "first", Kind: "operation.started"}); err != nil {
+				return err
+			}
+		}
+		bucket := tx.Bucket(recordsBucket).Bucket([]byte(crashRun))
+		return bucket.Put([]byte("last"), []byte(`{"id":"other","run":"`+crashRun+`"}`))
+	})
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	reader := incidentReader{path}
+	page, err := reader.RunPage(t.Context(), crashRun, 1)
+	if err != nil || !slices.Equal(page.IDs, []string{otherRun}) || page.Total != 2 || page.TotalAtLeast {
+		t.Fatal(page, err)
+	}
+	if result, err := reader.Incident(t.Context(), crashRun); err == nil || len(result.Records) != 0 {
+		t.Fatalf("partial runtime rows escaped a corrupt snapshot: %+v, %v", result, err)
+	}
+}

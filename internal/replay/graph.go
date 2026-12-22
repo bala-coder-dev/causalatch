@@ -25,6 +25,13 @@ type Edge struct {
 	Source string `json:"source"`
 }
 
+func compareEdge(a, b Edge) int {
+	if order := cmp.Compare(a.ID, b.ID); order != 0 {
+		return order
+	}
+	return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To))
+}
+
 type Issue struct {
 	Code    string `json:"code"`
 	Node    string `json:"node,omitempty"`
@@ -102,7 +109,24 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			graph.Issues = append(graph.Issues, Issue{"invalid_span_timestamp", id, ""})
 		}
 	}
-	edges := make(map[string]Edge, len(list))
+	edgeCapacity := 0
+	for _, r := range records {
+		edgeCapacity += len(r.WaitFor)
+		if r.Parent != "" {
+			edgeCapacity++
+		}
+	}
+	for _, i := range accepted {
+		s := &spans[i]
+		edgeCapacity += len(s.Links)
+		if s.ParentID != "" {
+			edgeCapacity++
+		}
+		if s.RecordID != "" {
+			edgeCapacity++
+		}
+	}
+	graph.Edges = make([]Edge, 0, edgeCapacity)
 	connect := func(from, to, kind, source string) {
 		if _, ok := nodes[from]; !ok {
 			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, to, from})
@@ -113,7 +137,7 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			return
 		}
 		id := kind + "|" + from + "|" + to
-		edges[id] = Edge{id, from, to, kind, source}
+		graph.Edges = append(graph.Edges, Edge{id, from, to, kind, source})
 	}
 	parents := make(map[string]string, len(list))
 	matched := map[string]bool{}
@@ -162,14 +186,15 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			graph.Issues = append(graph.Issues, Issue{"runtime_sequence_time_conflict", recordNode(b.ID), recordNode(a.ID)})
 		}
 	}
-	for _, id := range parentCycles(parents) {
-		parent := parents[id]
-		kind := "runtime_parent"
-		if list[nodes[id]].Source == "otel" {
-			kind = "span_parent"
+	if cycles := parentCycles(parents); len(cycles) > 0 {
+		cyclic := make(map[string]bool, len(cycles))
+		for _, id := range cycles {
+			cyclic[id] = true
+			graph.Issues = append(graph.Issues, Issue{"invalid_parent_cycle", id, parents[id]})
 		}
-		delete(edges, kind+"|"+parent+"|"+id)
-		graph.Issues = append(graph.Issues, Issue{"invalid_parent_cycle", id, parent})
+		graph.Edges = slices.DeleteFunc(graph.Edges, func(edge Edge) bool {
+			return (edge.Kind == "runtime_parent" || edge.Kind == "span_parent") && cyclic[edge.To]
+		})
 	}
 	// Sort indexes so chronological ordering moves integers instead of full nodes.
 	order := make([]int, len(list))
@@ -184,11 +209,8 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	for _, i := range order {
 		graph.Nodes = append(graph.Nodes, list[i].Node)
 	}
-	graph.Edges = make([]Edge, 0, len(edges))
-	for _, edge := range edges {
-		graph.Edges = append(graph.Edges, edge)
-	}
-	slices.SortFunc(graph.Edges, func(a, b Edge) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(graph.Edges, compareEdge)
+	graph.Edges = slices.CompactFunc(graph.Edges, func(a, b Edge) bool { return a == b })
 	slices.SortFunc(graph.Issues, func(a, b Issue) int {
 		return cmp.Or(cmp.Compare(a.Code, b.Code), cmp.Compare(a.Node, b.Node), cmp.Compare(a.Related, b.Related))
 	})

@@ -5,16 +5,104 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
 
 const sampleRun = "0123456789abcdef0123456789abcdef"
 
+func TestValidIDRequiresNonzeroLowercaseHex(t *testing.T) {
+	for _, value := range []string{"0000000000000000", "ABCDEF0123456789", "000000000000000g", "000000000000000", "000000000000000é"} {
+		if ValidID(value, 8) {
+			t.Errorf("accepted invalid identity %q", value)
+		}
+	}
+	if !ValidID("000000000000000a", 8) || !ValidID(sampleRun, 16) {
+		t.Fatal("rejected valid identities")
+	}
+}
+
 type runtimeFixture struct{ err error }
 
 func (r runtimeFixture) RunIDs(context.Context, string, int) ([]string, error) {
 	return []string{sampleRun}, r.err
+}
+
+func TestWeakAndListValidators(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   bool
+	}{
+		{[]string{` W/"current" `}, true},
+		{[]string{`"first,with,commas", W/"current"`}, true},
+		{[]string{`"first"`, `"current"`}, true},
+		{[]string{`*`}, true},
+		{[]string{`*`, `"unknown"`}, false},
+		{[]string{`"current"junk`}, false},
+		{[]string{`W/`}, false},
+		{[]string{`"other"`}, false},
+	} {
+		if got := matchesValidator(tc.values, `"current"`); got != tc.want {
+			t.Errorf("validator %v, got %v", tc.values, got)
+		}
+	}
+}
+
+type changingEvidence struct {
+	runtime RuntimeEvidence
+	spans   []Span
+}
+
+func (e *changingEvidence) RunIDs(context.Context, string, int) ([]string, error) {
+	return nil, nil
+}
+
+func (e *changingEvidence) Incident(context.Context, string) (RuntimeEvidence, error) {
+	copy := e.runtime
+	copy.Records = slices.Clone(e.runtime.Records)
+	return copy, nil
+}
+
+func (e *changingEvidence) ByRun(context.Context, string) ([]Span, error) {
+	return slices.Clone(e.spans), nil
+}
+
+func (e *changingEvidence) ByTrace(ctx context.Context, id string) ([]Span, error) {
+	return e.ByRun(ctx, id)
+}
+
+func TestSnapshotCacheObservesChangesInBothStores(t *testing.T) {
+	reader := &changingEvidence{runtime: RuntimeEvidence{Records: []Record{{ID: "start", Kind: "operation.started", AtMS: 1}}}}
+	handler := Engine{Runtime: reader, Telemetry: reader}.Handler()
+	get := func(view, tag string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun+view, nil)
+		request.Header.Set("If-None-Match", tag)
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, request)
+		return result
+	}
+	missing := get("", "")
+	first := missing.Header().Get("ETag")
+	if unchanged := get("", "W/"+first); unchanged.Code != 304 || unchanged.Body.Len() != 0 {
+		t.Fatal("identical snapshot not recognized")
+	}
+	reader.spans = []Span{{Ref: Ref{sampleRun, "0000000000000001"}, StartNS: 2, EndNS: 3}}
+	late := get("", first)
+	if late.Code != 200 || late.Header().Get("ETag") == first || !strings.Contains(late.Body.String(), `"telemetryEvidence":"present"`) {
+		t.Fatal("delayed telemetry hidden by a validator", late.Code)
+	}
+	reader.runtime.Records = append(reader.runtime.Records, Record{ID: "terminal", Parent: "start", Kind: "incident.failed", AtMS: 2})
+	changed := get("", late.Header().Get("ETag"))
+	if changed.Code != 200 || !strings.Contains(changed.Body.String(), `"outcome":"incident.failed"`) {
+		t.Fatal("new terminal evidence hidden by a validator", changed.Code)
+	}
+	reader.spans[0].EndNS++
+	view := get("/timeline", "")
+	if view.Code != 200 || !strings.Contains(view.Body.String(), `"endNs":"4"`) {
+		t.Fatal("same-count replacement hidden from a named view", view.Code)
+	}
 }
 func (r runtimeFixture) Incident(context.Context, string) (RuntimeEvidence, error) {
 	return RuntimeEvidence{Records: []Record{{ID: "incident", Kind: "operation.started", Operation: "private prompt", Resource: "private customer", AtMS: 1}}}, r.err
