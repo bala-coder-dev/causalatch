@@ -27,8 +27,8 @@ Use the value of `replay.id` with `-inspect` to read a saved run without dispatc
 | 1. Runtime and write evidence | Go, bbolt, seeded helpdesk fixture, monotonic deadline | Normal deadline dispatches one write and commits version 2. Tight or exact deadline yields zero dispatches and preserves version 1. |
 | 2. Telemetry ingestion | OpenTelemetry Collector with OTLP HTTP/gRPC, Go normalization, ClickHouse trace analytics | Both protocols deliver test traces. Span and event identity are preserved and sensitive fixture content is absent from storage and responses. |
 | 3. Deterministic projection | Go projection, bbolt for authoritative state/events, ClickHouse for span queries | Replay converges after duplicate or reordered arrival. Missing evidence is visible. An unsupported ordering claim is shown as unknown. |
-| 4. Investigation workspace | React, TypeScript, Three.js, synchronized 2D timeline, Go HTTP and WebSocket APIs | Follow a live run, select the shared dependency, scrub the write decision, and reconnect to a fresh snapshot after a gap. |
-| 5. Showcase release | Repeatable fixtures, demo walkthrough, benchmarks, public project metadata | Measure replay completeness, ingest-to-display lag, and scrub latency for 1,000- and 10,000-span cases. Compare diagnosis time and accuracy across 3D and 2D views. |
+| 4. Investigation workspace | React, TypeScript, interactive 2D SVG, an event timeline, and authenticated Go HTTP polling | Inspect shared dependencies, navigate from timeline to evidence, and see late telemetry on refresh. |
+| 5. Performance and reliability | Go profiles, isolated Compose load tests, benchmarks, and race checks | Measure graph and API costs, test recovery and backpressure, and validate ingestion through 100,000 spans. |
 
 ## Run the telemetry pipeline
 
@@ -148,6 +148,10 @@ Pop-Location
 ```
 
 The frontend tests require Node 22.22.2 or newer in the Node 22 line, Node 24.15+ in the Node 24 line, or Node 26+. The browser tests read the synthetic manifest and console password from the process environment. On Linux set `CAUSALATCH_CONSOLE_UID` and `CAUSALATCH_CONSOLE_GID` to the owner of the local bbolt file before starting Compose. Use the exact public HTTPS origin in `CAUSALATCH_CONSOLE_ORIGIN` behind a TLS reverse proxy that preserves Host. Read [console security and deployment limits](PHASE4.md) before sharing a deployment.
+
+## Performance and reliability
+
+The [Phase 5 report](PHASE5.md) includes baseline profiles, replay measurements, live ingestion and API results, and reproducible commands. The isolated load stack uses separate loopback ports and a separate ClickHouse volume. Investigations return `422` above the 20,000-row source cap.
 
 ## Related work
 

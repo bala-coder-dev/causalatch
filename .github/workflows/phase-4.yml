@@ -2,9 +2,9 @@ name: Console CI
 
 on:
   push:
-    branches: [phase-4/investigation-console, main]
+    branches: [phase-4/investigation-console, phase-5/performance-reliability, main]
   pull_request:
-    branches: [phase-3/causal-reconstruction, main]
+    branches: [phase-3/causal-reconstruction, phase-4/investigation-console, main]
 
 permissions:
   contents: read
@@ -66,3 +66,31 @@ jobs:
       - name: Stop disposable stack
         if: always() && steps.configure.outcome == 'success'
         run: docker compose -f compose.yaml -f compose.console.yaml down --volumes
+
+
+  performance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Race and benchmark smoke checks
+        run: |
+          go test -race -count=1 ./...
+          go test ./internal/replay -run '^$' -bench '^BenchmarkInvestigation$' -benchmem -benchtime=1x
+      - name: Start isolated performance services
+        run: docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml up -d --build --wait --wait-timeout 120
+      - name: Run live load and recovery smoke
+        env:
+          CAUSALATCH_PERF: '1'
+          CAUSALATCH_PERF_SMOKE: '1'
+          CAUSALATCH_PERF_RESTART: '1'
+        run: go test -race -count=1 -v . -run '^TestPhase5(LivePerformance|DatabaseRestart)$'
+      - name: Collect perf service diagnostics
+        if: failure()
+        run: docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml logs --no-color --tail 50
+      - name: Stop disposable performance stack
+        if: always()
+        run: docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml down --volumes

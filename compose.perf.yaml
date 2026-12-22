@@ -1,0 +1,13 @@
+# Use with -p causalatch-perf. Dedicated host ports keep the console stack available.
+services:
+  clickhouse:
+    ports: !override
+      - "127.0.0.1:18123:8123"
+  normalizer:
+    ports: !override
+      - "127.0.0.1:18080:8080"
+  collector:
+    ports: !override
+      - "127.0.0.1:14317:4317"
+      - "127.0.0.1:14318:4318"
+      - "127.0.0.1:13134:13133"

@@ -87,9 +87,16 @@ func TestBackpressureAndCancellationReleaseSlots(t *testing.T) {
 		wait(entered)
 	}
 	busy := httptest.NewRecorder()
-	handler.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil))
+	overflow, cancelOverflow := context.WithTimeout(t.Context(), time.Second)
+	defer cancelOverflow()
+	handler.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil).WithContext(overflow))
 	if busy.Code != 503 {
 		t.Fatal("expected bounded overload", busy.Code)
+	}
+	select {
+	case <-entered:
+		t.Fatal("overload reached the reader")
+	default:
 	}
 	for i, cancel := range cancels {
 		cancel()

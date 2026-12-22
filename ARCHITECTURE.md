@@ -49,3 +49,7 @@ Pinned components are Collector Contrib 0.144.0, Go SDK 1.40.0, OTLP Go types 1.
 ## Investigation console
 
 The React build and authenticated Go API share one origin. The shell adds session authorization around the Phase 3 API and serves static assets. Browser refreshes use read-only requests, with ETag validation for incident snapshots. The console container opens the bbolt path read-only and reads ClickHouse through the storage bridge. The dashboard summarizes bounded pages, while the URL retains an investigation's run, view, and evidence selection. See [Phase 4](PHASE4.md) for authentication, replay behavior, and performance limits.
+
+## Performance engineering
+
+Graph assembly indexes compact offsets into contiguous node storage and sorts offsets before assembling the timeline. A parent walk uses shared visit state to detect structural cycles. These changes preserve the same node and edge identities and keep wait and link cycles visible. The public investigation size and concurrency limits remain in force. [Phase 5](PHASE5.md) documents the measured impact and the isolated load stack.
