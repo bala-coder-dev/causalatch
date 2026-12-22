@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Activity, Boxes, ChevronRight, Search, ShieldCheck } from 'lucide-react'
+import { Investigation } from './Investigation'
 import { Dashboard } from './Dashboard'
 import { runPattern } from './api'
 
@@ -45,7 +46,7 @@ export function App() {
         </form>
       </header>
       <main>{error&&<p role="alert" className="notice warn">{error}</p>}
-        {active ? <div className="panel empty"><p className="mono">{active}</p><button className="button" onClick={()=>navigate('/')}>Back to incidents</button></div> : <Dashboard navigate={navigate}/>}
+        {active ? <Investigation key={active} id={active} location={location} navigate={navigate}/> : <Dashboard navigate={navigate}/>}
       </main>
     </div>
   </div>
