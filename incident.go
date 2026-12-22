@@ -9,6 +9,7 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const ticketReference = "ticket-083"
@@ -76,7 +77,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 
 	root := makeRecord("incident", "operation.started", "Triage ticket", "entry")
-	if err := db.Update(func(tx *bolt.Tx) error {
+	if err := traceUpdate(ctx, db, run, "incident.create", func(tx *bolt.Tx) error {
 		tickets := tx.Bucket(ticketsBucket)
 		if tickets.Get([]byte(run)) != nil || tx.Bucket(recordsBucket).Bucket([]byte(run)) != nil {
 			return errors.New("run already exists")
@@ -144,7 +145,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	if err := save(attempt); err != nil {
 		return err
 	}
-	if err := clock.wait(ctx, 240*time.Millisecond); err != nil {
+	if err := traceWait(ctx, run, clock, 240*time.Millisecond); err != nil {
 		return err
 	}
 	done := makeRecord("lookup-finished", "operation.finished", "Lookup completed", "tool")
@@ -165,7 +166,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	// can take time, so evaluate the policy under the same lock as dispatch.
 	decision := makeRecord("write-decision", "policy.evaluated", "Ticket write deadline", "tool")
 	decision.Parent, decision.Resource, decision.Operation = requested.ID, ticketReference, requested.Operation
-	if err := db.Update(func(tx *bolt.Tx) error {
+	if err := traceUpdate(ctx, db, run, "policy.evaluate_and_dispatch", func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -205,7 +206,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	committed := makeRecord("write-commit", "mutation.committed", "Ticket assignment updated", "database")
 	committed.Parent, committed.Resource, committed.Operation = processed.ID, ticketReference, requested.Operation
 	committed.Version = initialVersion + 1
-	err = db.Update(func(tx *bolt.Tx) error {
+	err = traceUpdate(ctx, db, run, "database.commit", func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -233,7 +234,12 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	if err != nil {
 		return err
 	}
+	_, verification := startRuntimeSpan(ctx, run, "database.verify")
 	version, err := ticketVersion(db, run)
+	if err != nil || version != committed.Version {
+		verification.SetStatus(codes.Error, "")
+	}
+	verification.End()
 	if err != nil {
 		return err
 	}

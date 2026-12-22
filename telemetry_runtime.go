@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	bolt "go.etcd.io/bbolt"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+)
+
+func runtimeTracer(ctx context.Context, protocol string) (*sdk.TracerProvider, error) {
+	var exporter sdk.SpanExporter
+	var err error
+	switch protocol {
+	case "http":
+		exporter, err = otlptracehttp.New(ctx)
+	case "grpc":
+		exporter, err = otlptracegrpc.New(ctx)
+	default:
+		return nil, fmt.Errorf("telemetry protocol must be http or grpc")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return sdk.NewTracerProvider(sdk.WithBatcher(exporter), sdk.WithResource(
+		resource.NewSchemaless(attribute.String("service.name", "causalatch-runtime")),
+	)), nil
+}
+
+// Export the durable runtime evidence using its original event times and record IDs.
+func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
+	parents := map[string]context.Context{"incident": ctx}
+	records := make(map[string]Record, len(replay.Records))
+	for _, record := range replay.Records {
+		records[record.ID] = record
+	}
+	var emit func(Record)
+	emit = func(record Record) {
+		if _, exists := parents[record.ID]; exists {
+			return
+		}
+		parents[record.ID] = ctx
+		parent := ctx
+		if ancestor, ok := records[record.Parent]; ok {
+			emit(ancestor)
+			parent = parents[ancestor.ID]
+		}
+		at := time.UnixMilli(record.At)
+		name := record.Kind
+		if record.ID == "write-decision" {
+			name = "policy.deadline_check"
+		}
+		if record.ID == "lookup-1" || record.ID == "lookup-2" || record.ID == "routing-lookup" {
+			name = "execute_tool"
+		}
+		next, span := tracer.Start(parent, name, trace.WithTimestamp(at), trace.WithAttributes(
+			attribute.String("causalatch.run_id", replay.ID),
+			attribute.String("causalatch.record_id", record.ID),
+			attribute.String("causalatch.event_kind", record.Kind),
+		))
+		parents[record.ID] = next
+		if name == "execute_tool" {
+			span.SetAttributes(attribute.String("gen_ai.operation.name", name), attribute.String("gen_ai.tool.name", "ticket_lookup"))
+		}
+		if record.Decision != "" {
+			span.SetAttributes(attribute.String("causalatch.decision", record.Decision), attribute.Int64("causalatch.deadline_ms", record.Deadline), attribute.Int64("causalatch.elapsed_ms", record.Elapsed))
+		}
+		if record.Version > 0 {
+			span.SetAttributes(attribute.Int("causalatch.ticket_version", record.Version))
+		}
+		if record.Failed {
+			span.SetStatus(codes.Error, "")
+		}
+		span.AddEvent(record.Kind, trace.WithTimestamp(at))
+		span.End(trace.WithTimestamp(at))
+	}
+	for _, record := range replay.Records {
+		emit(record)
+	}
+}
+
+func startRuntimeSpan(ctx context.Context, run, name string) (context.Context, trace.Span) {
+	return trace.SpanFromContext(ctx).TracerProvider().Tracer("causalatch/runtime").Start(ctx, name,
+		trace.WithAttributes(attribute.String("causalatch.run_id", run)))
+}
+
+func traceUpdate(ctx context.Context, db *bolt.DB, run, name string, operation func(*bolt.Tx) error) error {
+	_, span := startRuntimeSpan(ctx, run, name)
+	defer span.End()
+	err := db.Update(operation)
+	if err != nil {
+		span.SetStatus(codes.Error, "")
+	}
+	return err
+}
+
+func traceWait(ctx context.Context, run string, clock incidentClock, delay time.Duration) error {
+	ctx, span := startRuntimeSpan(ctx, run, "tool.retry_attempt")
+	defer span.End()
+	err := clock.wait(ctx, delay)
+	if err != nil {
+		span.SetStatus(codes.Error, "")
+	}
+	return err
+}
