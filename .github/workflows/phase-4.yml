@@ -2,9 +2,9 @@ name: Console CI
 
 on:
   push:
-    branches: [phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, main]
+    branches: [phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, main]
   pull_request:
-    branches: [phase-3/causal-reconstruction, phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, main]
+    branches: [phase-3/causal-reconstruction, phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, main]
 
 permissions:
   contents: read
