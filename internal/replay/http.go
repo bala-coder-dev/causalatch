@@ -132,6 +132,11 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request, cache *snap
 	case "explanation":
 		reply(w, 200, result.Explanation)
 	default:
+		if evidence.telemetry == "unavailable" {
+			// A failed read cannot revalidate even a previously degraded response.
+			reply(w, 200, result)
+			return
+		}
 		entry, err := encodeSnapshot(id, evidence, result)
 		if err == nil {
 			err = ctx.Err()
@@ -140,7 +145,7 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request, cache *snap
 			failed(w, err)
 			return
 		}
-		if !cached && evidence.telemetry != "unavailable" {
+		if !cached {
 			cache.CompareAndSwap(previous, entry.forCache())
 		}
 		entry.reply(w, request)

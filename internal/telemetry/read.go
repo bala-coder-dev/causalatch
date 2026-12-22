@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,17 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 		"FROM causalatch.spans FINAL WHERE "+column+" = {id:String} ORDER BY trace_id,span_id LIMIT "+
 		strconv.Itoa(replay.MaxEvidence+1)+" FORMAT TabSeparated")
 	query.Set("param_id", id)
+	// A clean EOF at a row boundary does not prove that the server sent every
+	// row. Require the finished query's row count on this same response.
+	query.Set("wait_end_of_query", "1")
+	query.Set("buffer_size", strconv.Itoa(4<<20))
+	query.Set("send_progress_in_http_headers", "0")
+	query.Set("read_overflow_mode", "throw")
+	query.Set("result_overflow_mode", "throw")
+	query.Set("timeout_overflow_mode", "throw")
+	// Bound server-side buffering as well as the encoded HTTP response. The
+	// server counts internal result bytes rather than bytes of this TSV stream.
+	query.Set("max_result_bytes", strconv.Itoa(64<<20))
 	// FINAL and a large store can use many workers even for a small result.
 	// Leave headroom for concurrent investigations and background merges.
 	query.Set("max_threads", "2")
@@ -54,20 +66,40 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.Header.Get("X-ClickHouse-Exception-Code") != "" {
+	exception := response.Header.Get("X-ClickHouse-Exception-Code")
+	if exception == "396" { // TOO_MANY_ROWS_OR_BYTES
+		return nil, replay.ErrLimit
+	}
+	if response.StatusCode != http.StatusOK || exception != "" {
 		return nil, fmt.Errorf("ClickHouse query status %d", response.StatusCode)
 	}
+	var summary struct {
+		Rows *uint64 `json:"result_rows,string"`
+	}
+	if err := json.Unmarshal([]byte(response.Header.Get("X-ClickHouse-Summary")), &summary); err != nil || summary.Rows == nil {
+		return nil, errors.New("missing completed ClickHouse result count")
+	}
+	if *summary.Rows > replay.MaxEvidence {
+		return nil, replay.ErrLimit
+	}
+	expected := int(*summary.Rows)
 	const maxBytes = 32 << 20
 	body := &io.LimitedReader{R: response.Body, N: maxBytes + 1}
 	dec := bufio.NewScanner(body)
 	dec.Buffer(nil, maxBytes+1)
 	dec.Split(terminatedRow)
-	rows := make([]replay.Span, 0)
+	rows := make([]replay.Span, 0, expected)
 	remainingLinks := replay.MaxDependencies
 	var previousTrace string
 	for dec.Scan() {
 		if body.N == 0 || len(rows) >= replay.MaxEvidence {
 			return nil, replay.ErrLimit
+		}
+		if len(rows) >= expected {
+			return nil, errors.New("ClickHouse result contains more rows than declared")
+		}
+		if len(rows)%256 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		span, err := decodeProjectedRow(dec.Bytes(), previousTrace, remainingLinks)
 		if err != nil {
@@ -85,6 +117,9 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 	}
 	if response.Trailer.Get("X-ClickHouse-Exception-Code") != "" {
 		return nil, errors.New("ClickHouse stream ended with an exception")
+	}
+	if len(rows) != expected {
+		return nil, errors.New("ClickHouse result contains fewer rows than declared")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

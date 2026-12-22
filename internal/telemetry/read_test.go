@@ -22,15 +22,20 @@ func TestClickHouseRejectsIncompleteReadsAndAcknowledgements(t *testing.T) {
 		body      string
 		exception bool
 		insert    bool
+		rows      string
 	}{
-		{"query failed after rows", valid + "Code: query failed\n", false, false},
-		{"truncated otherwise valid row", valid + strings.TrimSuffix(valid, "\n"), false, false},
-		{"query raised exception header", valid, true, false},
-		{"invalid stored parent", projectedRow("0000000000000001", "invalid", "", "chat", "9", ""), false, false},
-		{"invalid stored number", projectedRow("0000000000000001", "", "", "chat", "18446744073709551616", ""), false, false},
-		{"invalid stored link lengths", valid + projectedRow("0000000000000002", "", "", "", "9", "!"), false, false},
-		{"insert failed in body", "Code: insert failed", false, true},
-		{"insert exception header", "", true, true},
+		{"query failed after rows", valid + "Code: query failed\n", false, false, "2"},
+		{"truncated otherwise valid row", valid + strings.TrimSuffix(valid, "\n"), false, false, "2"},
+		{"truncated cleanly after row", valid, false, false, "2"},
+		{"extra complete row", valid + valid, false, false, "1"},
+		{"missing count", valid, false, false, ""},
+		{"invalid count", valid, false, false, "invalid"},
+		{"query raised exception header", valid, true, false, "1"},
+		{"invalid stored parent", projectedRow("0000000000000001", "invalid", "", "chat", "9", ""), false, false, "1"},
+		{"invalid stored number", projectedRow("0000000000000001", "", "", "chat", "18446744073709551616", ""), false, false, "1"},
+		{"invalid stored link lengths", valid + projectedRow("0000000000000002", "", "", "", "9", "!"), false, false, "2"},
+		{"insert failed in body", "Code: insert failed", false, true, ""},
+		{"insert exception header", "", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -42,6 +47,9 @@ func TestClickHouseRejectsIncompleteReadsAndAcknowledgements(t *testing.T) {
 				}
 				if tc.exception {
 					w.Header().Set("X-ClickHouse-Exception-Code", "1")
+				}
+				if tc.rows != "" {
+					w.Header().Set("X-ClickHouse-Summary", `{"result_rows":"`+tc.rows+`"}`)
 				}
 				_, _ = fmt.Fprint(w, tc.body)
 			}))
@@ -108,6 +116,7 @@ func TestSlowClickHouseReadPropagatesCancellation(t *testing.T) {
 func TestProjectedRowsDoNotInheritPriorFields(t *testing.T) {
 	link := testRunID + "0000000000000003"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-ClickHouse-Summary", `{"result_rows":"2"}`)
 		_, _ = fmt.Fprint(w, projectedRow("0000000000000001", "", "triage", "chat", "9", link),
 			projectedRow("0000000000000002", "0000000000000001", `triage\t`, `chat\nexecute_tool`, "0", ""))
 	}))
@@ -121,4 +130,26 @@ func TestProjectedRowsDoNotInheritPriorFields(t *testing.T) {
 
 func projectedRow(id, parent, record, operation, end, targets string) string {
 	return strings.Join([]string{testRunID, id, parent, record, operation, "1", end, "0", targets}, "\t") + "\n"
+}
+
+func TestClickHouseRejectsDeclaredResultOverBudget(t *testing.T) {
+	for _, serverLimit := range []bool{false, true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("wait_end_of_query") != "1" || q.Get("max_result_bytes") != "67108864" || q.Get("result_overflow_mode") != "throw" {
+				t.Error("completed-read budget was not requested")
+			}
+			if serverLimit {
+				w.Header().Set("X-ClickHouse-Exception-Code", "396")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("X-ClickHouse-Summary", fmt.Sprintf(`{"result_rows":"%d"}`, replay.MaxEvidence+1))
+		}))
+		rows, err := (Reader{ClickHouse{URL: server.URL, Client: server.Client()}}).ByRun(t.Context(), testRunID)
+		server.Close()
+		if len(rows) != 0 || !errors.Is(err, replay.ErrLimit) {
+			t.Fatalf("over-budget read returned %d rows, %v", len(rows), err)
+		}
+	}
 }

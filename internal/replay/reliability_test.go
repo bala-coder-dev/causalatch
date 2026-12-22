@@ -39,6 +39,32 @@ func TestReadErrorsCannotSupplyEvidence(t *testing.T) {
 	}
 }
 
+func TestPartialReadDoesNotReplaceCachedEvidence(t *testing.T) {
+	cache := new(snapshotCache)
+	good := Engine{Runtime: runtimeFixture{}, Telemetry: partialSpans{}}
+	bad := Engine{Runtime: runtimeFixture{}, Telemetry: partialSpans{errors.New("interrupted response")}}
+	get := func(e Engine, tag string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil)
+		request.SetPathValue("runID", sampleRun)
+		request.Header.Set("If-None-Match", tag)
+		res := httptest.NewRecorder()
+		e.detail(res, request, cache)
+		return res
+	}
+	first := get(good, "")
+	saved := cache.Load()
+	if saved == nil || first.Code != 200 || first.Header().Get("ETag") == "" {
+		t.Fatal("healthy response did not populate the cache")
+	}
+	failed := get(bad, "*")
+	if failed.Code != 200 || failed.Header().Get("ETag") != "" || cache.Load() != saved || len(saved.evidence.spans) != 1 {
+		t.Fatal("partial read validated or polluted the cache")
+	}
+	if get(good, first.Header().Get("ETag")).Code != 304 {
+		t.Fatal("recovery did not revalidate against fresh evidence")
+	}
+}
+
 func TestReplayBoundsDependencyFanout(t *testing.T) {
 	spans := benchmarkSpans{{Ref: Ref{sampleRun, "0000000000000001"}, Links: make([]Ref, 4*MaxEvidence+1)}}
 	if _, err := (Engine{Runtime: runtimeFixture{}, Telemetry: spans}).Replay(t.Context(), sampleRun); !errors.Is(err, ErrLimit) {
