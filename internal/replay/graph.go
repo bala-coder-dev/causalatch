@@ -49,6 +49,11 @@ type timedNode struct {
 	at uint64
 }
 
+type endpoint struct {
+	id     string
+	offset int // one-based, or zero for an unresolved node
+}
+
 func point(node Node, at, end uint64) timedNode {
 	node.StartNS = strconv.FormatUint(at, 10)
 	node.EndNS = strconv.FormatUint(end, 10)
@@ -68,43 +73,47 @@ func recordTime(ms int64) uint64 {
 func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	graph := Graph{Nodes: []Node{}, Edges: []Edge{}, Issues: []Issue{}}
 	capacity := len(runtime.Records) + len(spans)
-	nodes := make(map[string]int, capacity)
 	list := make([]timedNode, 0, capacity)
-	addNode := func(n timedNode) {
-		nodes[n.ID] = len(list)
-		list = append(list, n)
-	}
+	recordNodes := make(map[string]int, len(runtime.Records))
 	records := make(map[string]Record, len(runtime.Records))
 	for _, r := range runtime.Records {
 		id := recordNode(r.ID)
 		t := recordTime(r.AtMS)
 		records[r.ID] = r
-		addNode(point(Node{ID: id, Kind: r.Kind, Source: "bbolt", Sequence: r.Sequence, Failed: r.Failed}, t, t))
+		list = append(list, point(Node{ID: id, Kind: r.Kind, Source: "bbolt", Sequence: r.Sequence, Failed: r.Failed}, t, t))
+		recordNodes[r.ID] = len(list)
 		if t == 0 {
 			graph.Issues = append(graph.Issues, Issue{"invalid_runtime_timestamp", id, ""})
 		}
 	}
-	accepted := make(map[string]int, len(spans))
+	spanStart := len(list)
+	spanNodes := make(map[Ref]int, len(spans))
+	accepted := make([]int, 0, len(spans))
 	for i, s := range spans {
-		id := spanNode(s.Ref)
 		// Conflicting repeated identities are reduced to a canonical payload.
 		// ClickHouse normally resolves duplicate immutable spans before this step.
-		if previous, ok := accepted[id]; ok {
-			a, _ := json.Marshal(spans[previous])
+		if found := spanNodes[s.Ref]; found != 0 {
+			offset := found - 1
+			a, _ := json.Marshal(spans[accepted[offset-spanStart]])
 			b, _ := json.Marshal(s)
 			if string(a) == string(b) {
 				continue
 			}
-			graph.Issues = append(graph.Issues, Issue{"conflicting_span_identity", id, ""})
-			if string(a) < string(b) {
-				continue
+			graph.Issues = append(graph.Issues, Issue{"conflicting_span_identity", list[offset].ID, ""})
+			if string(b) < string(a) {
+				accepted[offset-spanStart] = i
 			}
+			continue
 		}
-		accepted[id] = i
+		list = append(list, timedNode{Node: Node{ID: spanNode(s.Ref)}})
+		spanNodes[s.Ref] = len(list)
+		accepted = append(accepted, i)
 	}
-	for id, i := range accepted {
+	for slot, i := range accepted {
 		s := spans[i]
-		addNode(point(Node{ID: id, Kind: s.Operation, Source: "otel", Failed: s.Status == 2}, s.StartNS, s.EndNS))
+		offset := spanStart + slot
+		id := list[offset].ID
+		list[offset] = point(Node{ID: id, Kind: s.Operation, Source: "otel", Failed: s.Status == 2}, s.StartNS, s.EndNS)
 		if s.StartNS == 0 || s.EndNS < s.StartNS {
 			graph.Issues = append(graph.Issues, Issue{"invalid_span_timestamp", id, ""})
 		}
@@ -127,49 +136,68 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 		}
 	}
 	graph.Edges = make([]Edge, 0, edgeCapacity)
-	connect := func(from, to, kind, source string) {
-		if _, ok := nodes[from]; !ok {
-			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, to, from})
+	connect := func(from, to endpoint, kind, source string) {
+		if from.offset == 0 {
+			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, to.id, from.id})
 			return
 		}
-		if _, ok := nodes[to]; !ok {
-			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, from, to})
+		if to.offset == 0 {
+			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, from.id, to.id})
 			return
 		}
-		id := kind + "|" + from + "|" + to
-		graph.Edges = append(graph.Edges, Edge{id, from, to, kind, source})
+		id := kind + "|" + from.id + "|" + to.id
+		graph.Edges = append(graph.Edges, Edge{id, from.id, to.id, kind, source})
 	}
-	parents := make(map[string]string, len(list))
+	parents := make([]int, len(list))
+	// Reuse the node's owned ID for existing targets. Only unresolved targets
+	// need a new ID to describe the missing relationship.
+	resolveSpan := func(ref Ref) endpoint {
+		if offset := spanNodes[ref]; offset != 0 {
+			return endpoint{list[offset-1].ID, offset}
+		}
+		return endpoint{id: spanNode(ref)}
+	}
+	resolveRecord := func(ref string) endpoint {
+		if offset := recordNodes[ref]; offset != 0 {
+			return endpoint{list[offset-1].ID, offset}
+		}
+		return endpoint{id: recordNode(ref)}
+	}
 	matched := map[string]bool{}
 	for _, r := range records {
-		id := recordNode(r.ID)
+		node := resolveRecord(r.ID)
 		if r.Parent != "" {
-			parent := recordNode(r.Parent)
-			parents[id] = parent
-			connect(parent, id, "runtime_parent", "bbolt")
-			if i, ok := nodes[parent]; ok && (list[i].at > list[nodes[id]].at || (list[i].Sequence > 0 && r.Sequence > 0 && list[i].Sequence >= r.Sequence)) {
-				graph.Issues = append(graph.Issues, Issue{"runtime_parent_order", id, parent})
+			parent := resolveRecord(r.Parent)
+			connect(parent, node, "runtime_parent", "bbolt")
+			parents[node.offset-1] = parent.offset
+			if parent.offset != 0 {
+				p := &list[parent.offset-1]
+				if p.at > list[node.offset-1].at || (p.Sequence > 0 && r.Sequence > 0 && p.Sequence >= r.Sequence) {
+					graph.Issues = append(graph.Issues, Issue{"runtime_parent_order", node.id, parent.id})
+				}
 			}
 		}
 		for _, dep := range r.WaitFor {
-			connect(id, recordNode(dep), "runtime_wait", "bbolt")
+			connect(node, resolveRecord(dep), "runtime_wait", "bbolt")
 		}
 	}
-	for id, i := range accepted {
+	for slot, i := range accepted {
 		s := spans[i]
+		offset := spanStart + slot
+		node := endpoint{list[offset].ID, offset + 1}
 		if s.ParentID != "" {
-			parent := spanNode(Ref{s.TraceID, s.ParentID})
-			parents[id] = parent
-			connect(parent, id, "span_parent", "otel")
-			if j, ok := nodes[parent]; ok && list[j].at > s.StartNS {
-				graph.Issues = append(graph.Issues, Issue{"span_parent_start_order", id, parent})
+			parent := resolveSpan(Ref{s.TraceID, s.ParentID})
+			parents[offset] = parent.offset
+			connect(parent, node, "span_parent", "otel")
+			if parent.offset != 0 && list[parent.offset-1].at > s.StartNS {
+				graph.Issues = append(graph.Issues, Issue{"span_parent_start_order", node.id, parent.id})
 			}
 		}
 		for _, link := range s.Links {
-			connect(id, spanNode(link), "span_link", "otel")
+			connect(node, resolveSpan(link), "span_link", "otel")
 		}
 		if s.RecordID != "" {
-			connect(id, recordNode(s.RecordID), "correlation", "otel_claim")
+			connect(node, resolveRecord(s.RecordID), "correlation", "otel_claim")
 			matched[s.RecordID] = true
 		}
 	}
@@ -188,9 +216,10 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	}
 	if cycles := parentCycles(parents); len(cycles) > 0 {
 		cyclic := make(map[string]bool, len(cycles))
-		for _, id := range cycles {
+		for _, offset := range cycles {
+			id := list[offset].ID
 			cyclic[id] = true
-			graph.Issues = append(graph.Issues, Issue{"invalid_parent_cycle", id, parents[id]})
+			graph.Issues = append(graph.Issues, Issue{"invalid_parent_cycle", id, list[parents[offset]-1].ID})
 		}
 		graph.Edges = slices.DeleteFunc(graph.Edges, func(edge Edge) bool {
 			return (edge.Kind == "runtime_parent" || edge.Kind == "span_parent") && cyclic[edge.To]
@@ -218,29 +247,33 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	return graph
 }
 
-// Only parent edges have an acyclic structure. Wait and link edges can retain
-// cycles as recorded, including cycles through records whose parentage is valid.
-func parentCycles(parents map[string]string) []string {
+// parents holds one-based node offsets. Zero means no resolved parent.
+// Returned cycle members are zero-based offsets. Only parent edges are checked.
+func parentCycles(parents []int) []int {
 	const (
 		visiting = 1
 		visited  = 2
 	)
-	state := make(map[string]uint8, len(parents))
-	var cycles []string
-	for start := range parents {
-		id := start
-		for id != "" && state[id] == 0 {
-			state[id] = visiting
-			id = parents[id]
+	state := make([]uint8, len(parents)+1)
+	var cycles []int
+	for i, parent := range parents {
+		if parent == 0 {
+			continue
 		}
-		if id != "" && state[id] == visiting {
-			cycles = append(cycles, id)
-			for next := parents[id]; next != id; next = parents[next] {
-				cycles = append(cycles, next)
+		start := i + 1
+		id := start
+		for id != 0 && state[id] == 0 {
+			state[id] = visiting
+			id = parents[id-1]
+		}
+		if id != 0 && state[id] == visiting {
+			cycles = append(cycles, id-1)
+			for next := parents[id-1]; next != id; next = parents[next-1] {
+				cycles = append(cycles, next-1)
 			}
 		}
 		// After each walk all temporary visiting marks are cleared.
-		for id = start; id != "" && state[id] == visiting; id = parents[id] {
+		for id = start; id != 0 && state[id] == visiting; id = parents[id-1] {
 			state[id] = visited
 		}
 	}

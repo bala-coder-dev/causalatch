@@ -171,10 +171,10 @@ func TestBackpressureAndCancellationReleaseSlots(t *testing.T) {
 }
 
 func TestParentCycleWalkHandlesLongChainsAndMissingParents(t *testing.T) {
-	parents := map[string]string{"before": "a", "a": "b", "b": "c", "c": "a", "orphan": "absent", "safe": "orphan"}
+	parents := []int{2, 3, 4, 2, 0, 5}
 	cycles := parentCycles(parents)
 	slices.Sort(cycles)
-	if !slices.Equal(cycles, []string{"a", "b", "c"}) {
+	if !slices.Equal(cycles, []int{1, 2, 3}) {
 		t.Fatal(cycles)
 	}
 }
