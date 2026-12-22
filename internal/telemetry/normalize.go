@@ -218,7 +218,7 @@ func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
 				row := Span{
 					TraceID: key.trace, SpanID: key.span,
 					ParentID: hex.EncodeToString(parent), RunID: run, RecordID: record, Service: service,
-					Name: permitted(source.GetName(), evidenceKinds+" invoke_agent create_agent chat execute_tool embeddings text_completion generate_content policy.deadline_check incident.create policy.evaluate_and_dispatch database.commit database.verify tool.retry_attempt"), Kind: int32(source.GetKind()), Status: int32(source.GetStatus().GetCode()),
+					Name: operationName(source.GetName()), Kind: int32(source.GetKind()), Status: int32(source.GetStatus().GetCode()),
 					Start: start, End: end, Scope: permitted(scope.GetScope().GetName(), "causalatch/runtime fixture/test"), ScopeVersion: permitted(scope.GetScope().GetVersion(), "1.0"),
 					Resource: res, Attributes: attrs, Events: []Event{}, Links: []Link{},
 				}
@@ -234,4 +234,8 @@ func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
 	}
 	rows, cycles := rejectParentCycles(rows, indices)
 	return rows, rejected + cycles
+}
+
+func operationName(value string) string {
+	return permitted(value, evidenceKinds+" invoke_agent create_agent chat execute_tool embeddings text_completion generate_content policy.deadline_check incident.create policy.evaluate_and_dispatch database.commit database.verify tool.retry_attempt")
 }
