@@ -1,0 +1,53 @@
+name: Telemetry CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, phase-2/telemetry-ingestion]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check Go formatting
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - run: go test -count=1 ./...
+      - run: go vet ./...
+      - run: go mod verify
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Start local services
+        run: |
+          docker compose up -d --build --wait --wait-timeout 120
+          curl --fail --silent --retry 20 --retry-connrefused http://127.0.0.1:13133/
+      - name: Test Collector HTTP and gRPC against ClickHouse
+        env:
+          CAUSALATCH_INTEGRATION: '1'
+        run: go test -count=1 -v ./internal/telemetry -run '^TestComposePipeline$'
+      - name: Collect failed service diagnostics
+        if: failure()
+        run: docker compose logs --tail 80
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes

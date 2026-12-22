@@ -3,18 +3,24 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"time"
+
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func execute() error {
+func execute() (result error) {
 	mode := flag.String("deadline", "normal", "demo deadline: normal or tight")
 	path := flag.String("db", filepath.Join("data", "causalatch.db"), "local evidence database")
 	scenario := flag.String("scenario", "success", "success, exhausted, tool-error or commit-error")
 	inspect := flag.String("inspect", "", "read an existing run by ID")
+	protocol := flag.String("telemetry", "", "export OTLP via http or grpc")
 	flag.Parse()
 	var deadline time.Duration
 	switch *mode {
@@ -39,7 +45,35 @@ func execute() error {
 		if err != nil {
 			return err
 		}
-		if err := simulate(context.Background(), db, id, deadline, realClock, *scenario); err != nil {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		var runtimeEnd time.Time
+		if *protocol != "" {
+			provider, err := runtimeTracer(ctx, *protocol)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				result = errors.Join(result, provider.Shutdown(shutdown))
+			}()
+			tracer := provider.Tracer("causalatch/runtime")
+			var root trace.Span
+			ctx, root = startIncidentSpan(ctx, tracer, id, time.Now())
+			defer func() {
+				if evidence, err := snapshot(db, id); err == nil {
+					traceEvidence(ctx, tracer, evidence)
+				}
+				if result != nil {
+					root.SetStatus(codes.Error, "")
+				}
+				root.End(trace.WithTimestamp(runtimeEnd))
+			}()
+		}
+		err = simulate(ctx, db, id, deadline, realClock, *scenario)
+		runtimeEnd = time.Now()
+		if err != nil {
 			return fmt.Errorf("run %s: %w", id, err)
 		}
 	}

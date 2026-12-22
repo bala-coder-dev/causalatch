@@ -1,0 +1,152 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"sync/atomic"
+
+	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	code "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+type Store interface {
+	Insert(context.Context, []Span) error
+	Ping(context.Context) error
+}
+
+type Receiver struct {
+	store                      Store
+	logger                     *slog.Logger
+	stored, rejected, failures atomic.Uint64
+	slots                      chan struct{}
+}
+
+func NewReceiver(store Store, logger *slog.Logger) http.Handler {
+	r := &Receiver{store: store, logger: logger, slots: make(chan struct{}, 4)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/traces", r.export)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, req *http.Request) {
+		if err := store.Ping(req.Context()); err != nil {
+			http.Error(w, "storage unavailable", 503)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "causalatch_spans_stored_total %d\ncausalatch_spans_rejected_total %d\ncausalatch_ingestion_failures_total %d\n", r.stored.Load(), r.rejected.Load(), r.failures.Load())
+	})
+	return mux
+}
+
+func (r *Receiver) export(w http.ResponseWriter, req *http.Request) {
+	content, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	switch content {
+	case "application/x-protobuf", "application/json":
+	default:
+		http.Error(w, "unsupported content type", 415)
+		return
+	}
+	encode := proto.Marshal
+	decode := proto.Unmarshal
+	if content == "application/json" {
+		encode = protojson.Marshal
+		decode = protojson.Unmarshal
+	}
+	write := func(status int, message proto.Message) {
+		body, err := encode(message)
+		if err != nil {
+			http.Error(w, "encoding failed", 500)
+			return
+		}
+		w.Header().Set("Content-Type", content)
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	default:
+		r.failures.Add(1)
+		write(503, &code.Status{Code: 14, Message: "ingestion busy"})
+		return
+	}
+	if enc := req.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
+		write(415, &code.Status{Code: 3, Message: "unsupported content encoding"})
+		return
+	}
+	const maxBody = 4 << 20
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxBody))
+	var payload collector.ExportTraceServiceRequest
+	if err != nil || decode(body, &payload) != nil {
+		r.failures.Add(1)
+		r.logger.Warn("OTLP request rejected", "reason", "invalid or oversized body")
+		write(400, &code.Status{Code: 3, Message: "invalid or oversized OTLP body"})
+		return
+	}
+	rows, rejected := normalize(&payload)
+	if len(rows) > 0 {
+		if err := r.store.Insert(req.Context(), rows); err != nil {
+			r.failures.Add(1)
+			r.logger.Error("telemetry insert failed", "reason", "storage unavailable or rejected batch")
+			write(503, &code.Status{Code: 14, Message: "telemetry storage unavailable"})
+			return
+		}
+	}
+	r.stored.Add(uint64(len(rows)))
+	r.rejected.Add(uint64(rejected))
+	response := &collector.ExportTraceServiceResponse{}
+	if rejected > 0 {
+		r.logger.Warn("invalid spans rejected", "count", rejected)
+		response.PartialSuccess = &collector.ExportTracePartialSuccess{RejectedSpans: int64(rejected), ErrorMessage: "invalid span identity, relationship, timestamp, or duplicate identity"}
+	}
+	write(200, response)
+}
+
+type ClickHouse struct {
+	URL, User, Password string
+	Client              *http.Client
+}
+
+func (s ClickHouse) query(ctx context.Context, sql string, body io.Reader) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, body)
+	if err != nil {
+		return err
+	}
+	query := req.URL.Query()
+	query.Set("query", sql)
+	req.URL.RawQuery = query.Encode()
+	req.SetBasicAuth(s.User, s.Password)
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("ClickHouse HTTP status %d", resp.StatusCode)
+	}
+	return err
+}
+
+func (s ClickHouse) Ping(ctx context.Context) error {
+	return s.query(ctx, "SELECT 1 FROM causalatch.spans LIMIT 1", nil)
+}
+func (s ClickHouse) Insert(ctx context.Context, rows []Span) error {
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	for _, row := range rows {
+		if err := encoder.Encode(row); err != nil {
+			return err
+		}
+	}
+	return s.query(ctx, "INSERT INTO causalatch.spans FORMAT JSONEachRow", &body)
+}

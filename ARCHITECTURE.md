@@ -14,4 +14,34 @@ The deadline governs admission to the local tool. The runtime checks the monoton
 
 The seed and commit records retain version history. Cancellation records a terminal event when storage remains available. A process crash can leave an incomplete run. Inspect its saved records with the run ID. Treat missing evidence as unknown. Recovery supports inspection only and never automatically repeats a write. Older runs may lack lifecycle and verification events.
 
-The CLI uses synthetic labels and local storage. Keep database files private and outside version control. No external model or remote tool participates in these fixtures. The deployment diagram in the README describes later phases.
+The CLI uses synthetic labels and local storage. Keep database files private and outside version control. No external model or remote tool participates in these fixtures.
+
+## Telemetry ingestion
+
+```text
+Go SDK runtime -> Collector OTLP HTTP or gRPC -> OTLP HTTP -> Go normalizer -> ClickHouse
+      |
+      +-> bbolt authoritative incident state and runtime records
+```
+
+The runtime root starts at the invocation boundary rounded down to bbolt's millisecond precision. It ends when the simulation returns, before snapshot serialization or export. The root's incident event uses the original bbolt timestamp. Other runtime records use the original timestamp as both span endpoints and event time. They carry the `causalatch.evidence_point` flag and sequence. These zero-duration points represent evidence, while measured operation spans carry durations. Parent edges between points represent causal ancestry. The exporter emits parent spans first and orders records by timestamp, sequence and record ID. Only bbolt proves a ticket commit or verification. The normalizer accepts OTLP Protobuf and JSON at `POST /v1/traces`. Compose publishes Collector gRPC 4317, Collector HTTP 4318, Collector health 13133 and normalizer HTTP 8080 on loopback. Storage is accessible through the internal Docker network. The normalizer exposes `GET /healthz` and `GET /metrics`.
+
+The exporter starts all evidence spans with their original parent relationships, then adds `WaitFor` links using the target spans' actual contexts. This preserves shared dependencies, forward references, and both sides of a multi-record dependency cycle. Links never change span parentage. Repeated target IDs collapse to the first occurrence. Missing targets, invalid contexts, and self-links are omitted. The runtime SDK has no per-span link count cap for the finite incident graph. [OpenTelemetry span links](https://opentelemetry.io/docs/specs/otel/trace/api/#add-link)
+
+The [versioned schema](deploy/001-spans.sql) stores trace, span, parent and link IDs, nanosecond timestamps, computed duration, status, scope, attributes, events and run/record correlation. Trace IDs and span IDs are lowercase hex. The sorting key supports trace lookup. The run ID Bloom filter and time min/max index help skip unrelated data. ReplacingMergeTree groups duplicate identities in one partition and discards copies during merges. Query with `FINAL` for logical deduplication before background merges finish. A conflicting payload with the same IDs can replace the older payload. CausaLatch assumes producers treat completed span identities as immutable.
+
+### Validation and retries
+
+Span and trace IDs must be nonzero and the required length. Parent IDs must be empty or valid, and a span cannot parent itself. Missing parents may arrive later. The normalizer rejects parent cycles present within a request. A span must start after the Unix epoch and end at or after its start within the signed nanosecond range. Events must fall within the inclusive span bounds. Malformed links or self-links reject the entire span and contribute one rejection to OTLP partial success.
+
+The first structurally valid identity in a request reserves the trace and span ID pair. Later copies are counted as rejected. Cycle validation then runs on the selected rows. Across requests, ClickHouse queries use `FINAL`. Storage errors are retryable. The Collector acknowledges ingress before the normalizer writes to disk. Bounded in-memory buffering and retry limits mean a restart or sustained outage can lose pending telemetry.
+
+### Privacy
+
+An exact catalog controls which values survive in each string metadata field. Unlisted service, model, tool and runtime labels are omitted. Unlisted span, event and scope labels become empty. Prompt and message bodies, ticket contents, exception messages, status text, trace state and unknown attributes are omitted. Responses and logs contain fixed reasons and counts.
+
+Opaque trace, span and run IDs have structural checks. Numeric counters and allowed labels still come from producers. A producer could encode data in permitted fields, so use trusted instrumentation. The policy applies to new ingestion. Existing volumes can contain telemetry accepted under the earlier policy. Local Compose binds ingress to loopback and isolates ClickHouse on an internal network. Shared deployments require authentication and TLS.
+
+Pinned components are Collector Contrib 0.144.0, Go SDK 1.40.0, OTLP Go types 1.9.0 and ClickHouse 25.8.15.35. The normalizer uses ClickHouse's HTTP interface and the standard Go client. Runtime correlation keys use the `causalatch.*` namespace. Model/tool names and token counters use OpenTelemetry GenAI convention keys.
+
+[OTLP](https://opentelemetry.io/docs/specs/otlp/), [Go exporters](https://opentelemetry.io/docs/languages/go/exporters/), [Collector configuration](https://opentelemetry.io/docs/collector/configuration/) and [ReplacingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree).

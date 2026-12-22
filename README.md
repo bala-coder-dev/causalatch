@@ -30,22 +30,44 @@ Use the value of `replay.id` with `-inspect` to read a saved run without dispatc
 | 4. Investigation workspace | React, TypeScript, Three.js, synchronized 2D timeline, Go HTTP and WebSocket APIs | Follow a live run, select the shared dependency, scrub the write decision, and reconnect to a fresh snapshot after a gap. |
 | 5. Showcase release | Repeatable fixtures, demo walkthrough, benchmarks, public project metadata | Measure replay completeness, ingest-to-display lag, and scrub latency for 1,000- and 10,000-span cases. Compare diagnosis time and accuracy across 3D and 2D views. |
 
-### Data flow
+## Run the telemetry pipeline
 
-```text
-Synthetic agents → shared lookup fixture → deadline policy → ticket store
-     │                                         │                  │
-     │ OTLP                                    └── runtime events ┘
-     ▼                                                    │
-Collector → Go normalizer → ClickHouse                bbolt
-                                    └── Go projection ────┘
-                                             │
-                                     HTTP and WebSocket
-                                             │
-                                     3D graph and timeline
+Run from the repository root with Docker Engine and Compose v2 or newer.
+
+```powershell
+docker compose up -d --build --wait
+Invoke-RestMethod http://127.0.0.1:13133/
+Invoke-WebRequest http://127.0.0.1:8080/healthz
+
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = 'http://127.0.0.1:4318'
+$run = go run . -telemetry http -deadline normal | ConvertFrom-Json
+
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = 'http://127.0.0.1:4317'
+$denied = go run . -telemetry grpc -deadline tight | ConvertFrom-Json
+
+$run.ticketVersion
+$denied.ticketVersion
+docker compose exec -T clickhouse clickhouse-client --query "SELECT trace_id, span_id, parent_span_id, operation_name, start_ns, duration_ns, span_attributes FROM causalatch.spans FINAL WHERE run_id = '$($run.replay.id)' ORDER BY start_ns"
+Invoke-RestMethod http://127.0.0.1:8080/metrics
 ```
 
-bbolt owns the ticket version and committed write evidence. The runtime writes them atomically. GenAI spans provide timing and token evidence, while runtime events identify waits, retry attempts, authorization decisions, and dispatch. The UI reads a revisioned snapshot. Confirmed effects come from evidence committed with the ticket update. The first phase uses a scripted local lookup with real delays. MCP transport and OTLP integration belong to phase 2.
+Collector health returns HTTP 200 and storage readiness returns HTTP 204. Ticket versions are 2 and 1. Poll the ClickHouse query for a few seconds while Collector batches arrive. The runtime CLI runs on the host and uses bbolt for its authoritative ticket and event database. If your terminal lacks Go on PATH, replace `go` with the full executable path.
+
+Historical evidence has a zero duration and carries `causalatch.evidence_point` and `causalatch.sequence`. Unknown metadata labels are omitted or stored as empty strings. The stricter catalog applies to new ingestion.
+
+The default Go suite runs unit tests and skips the live pipeline. Run the live tests explicitly against Compose using the commands below.
+
+```powershell
+go test ./...
+$env:CAUSALATCH_INTEGRATION = '1'
+go test -count=1 -v ./internal/telemetry -run TestComposePipeline
+Remove-Item Env:CAUSALATCH_INTEGRATION
+docker compose down
+```
+
+[Telemetry CI](.github/workflows/phase-2.yml) runs formatting, unit tests, vet and module verification separately from the live Compose tests. The integration job cleans up its disposable stack even after failure.
+
+ClickHouse data survives `docker compose down`. See [the architecture](ARCHITECTURE.md) for privacy, identity and retry semantics.
 
 ## Related work
 
