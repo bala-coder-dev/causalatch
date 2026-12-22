@@ -108,3 +108,33 @@ func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]
 	}
 	return ids, err
 }
+
+func (r incidentReader) CountRuns(ctx context.Context) (int, bool, error) {
+	count := 0
+	capped := false
+	err := r.view(ctx, func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(recordsBucket)
+		if bucket == nil {
+			return nil
+		}
+		cursor := bucket.Cursor()
+		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !replay.ValidID(string(key), 16) {
+				continue
+			}
+			if count == replay.MaxEvidence {
+				capped = true
+				break
+			}
+			count++
+		}
+		return nil
+	})
+	if errors.Is(err, replay.ErrNotFound) {
+		err = nil
+	}
+	return count, capped, err
+}

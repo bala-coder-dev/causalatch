@@ -52,10 +52,22 @@ func (e Engine) list(w http.ResponseWriter, request *http.Request) {
 	if len(ids) == limit {
 		next = ids[len(ids)-1]
 	}
+	var total *int
+	var atLeast bool
+	if counter, ok := e.Runtime.(interface {
+		CountRuns(context.Context) (int, bool, error)
+	}); ok {
+		if count, capped, err := counter.CountRuns(ctx); err == nil {
+			total = &count
+			atLeast = capped
+		}
+	}
 	reply(w, 200, struct {
-		Runs []string `json:"runIds"`
-		Next string   `json:"next,omitempty"`
-	}{ids, next})
+		Runs         []string `json:"runIds"`
+		Next         string   `json:"next,omitempty"`
+		Total        *int     `json:"total,omitempty"`
+		TotalAtLeast bool     `json:"totalAtLeast,omitempty"`
+	}{ids, next, total, atLeast})
 }
 
 func (e Engine) detail(w http.ResponseWriter, request *http.Request) {
@@ -65,7 +77,7 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	switch view {
-	case "", "graph", "timeline", "evidence", "explanation":
+	case "", "summary", "graph", "timeline", "evidence", "explanation":
 	default:
 		failed(w, ErrNotFound)
 		return
@@ -78,6 +90,8 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	switch view {
+	case "summary":
+		reply(w, 200, summarize(result))
 	case "graph":
 		reply(w, 200, result.Graph)
 	case "timeline":
