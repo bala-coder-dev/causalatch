@@ -27,12 +27,14 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 	children := map[string][]Record{}
 	requests := []Record{}
 	seeded := 0
+	conflictingSeed := false
 	hasCommit := false
 	for _, r := range runtime.Records {
 		if r.Kind == "mutation.requested" {
 			requests = append(requests, r)
 		}
 		if r.Kind == "state.seeded" && r.Version > 0 {
+			conflictingSeed = conflictingSeed || seeded != 0 && seeded != r.Version
 			seeded = r.Version
 		}
 		if r.Kind == "mutation.committed" {
@@ -42,6 +44,9 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 	}
 	slices.SortFunc(requests, func(a, b Record) int { return cmp.Or(cmp.Compare(a.Sequence, b.Sequence), cmp.Compare(a.ID, b.ID)) })
 	results := make([]Mutation, 0, len(requests))
+	if conflictingSeed {
+		graph.Issues = append(graph.Issues, Issue{Code: "conflicting_seed_versions"})
+	}
 	for _, request := range requests {
 		m := Mutation{Request: recordNode(request.ID), Outcome: "UNKNOWN", Stages: []Stage{{Name: "requested", Evidence: recordNode(request.ID)}}, Missing: []string{}}
 		previous := request
@@ -110,13 +115,14 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 								if verified.Version == result.Version {
 									m.Verified = true
 								} else {
+									m.Missing = append(m.Missing, "matching_verification_version")
 									graph.Issues = append(graph.Issues, Issue{"verification_version_mismatch", recordNode(verified.ID), recordNode(result.ID)})
 								}
 							}
 						default:
 							graph.Issues = append(graph.Issues, Issue{"invalid_commit_version", recordNode(result.ID), ""})
 						}
-					} else if !broken && !hasCommit && terminal == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
+					} else if !broken && !hasCommit && !conflictingSeed && terminal == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
 						m.Outcome = "EXECUTED_NOT_COMMITTED"
 					}
 				}

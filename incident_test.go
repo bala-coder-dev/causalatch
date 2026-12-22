@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestDeadlineAndTicketEvidence(t *testing.T) {
@@ -167,5 +170,66 @@ func TestInterruptedRun(t *testing.T) {
 	version, err := ticketVersion(db, "partial")
 	if err != nil || version != 1 {
 		t.Fatal(err, version)
+	}
+}
+
+func TestCancellationBeforeDurableTransitions(t *testing.T) {
+	for _, afterAdmission := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		clock := instantClock()
+		if afterAdmission {
+			clock.wait = func(context.Context, time.Duration) error { cancel(); return nil }
+		} else {
+			now := clock.now
+			clock.now = func() time.Time { cancel(); return now() }
+		}
+		db, err := openStore(filepath.Join(t.TempDir(), "cancel.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := runIncident(ctx, db, "run", time.Minute, clock); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		cancel()
+		view, err := snapshot(db, "run")
+		if afterAdmission {
+			if err != nil || slices.ContainsFunc(view.Records, func(r Record) bool { return r.ID == "routing-finished" }) || view.Records[len(view.Records)-1].Kind != "incident.cancelled" {
+				t.Fatalf("unexpected evidence after cancellation: %+v, %v", view, err)
+			}
+		} else if err == nil {
+			t.Fatal("cancelled admission created a run")
+		}
+	}
+}
+
+func TestConflictingCommitRecordAbortsTicketUpdate(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "conflict.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	clock := instantClock()
+	wait := clock.wait
+	clock.wait = func(ctx context.Context, delay time.Duration) error {
+		if delay == 240*time.Millisecond {
+			row := Record{ID: "write-commit", Run: "run", Kind: "operation.finished", At: clock.now().UnixMilli()}
+			if err := db.Update(func(tx *bolt.Tx) error {
+				if err := putRecord(tx, row); err != nil {
+					return err
+				}
+				return putRecord(tx, row)
+			}); err != nil {
+				return err
+			}
+		}
+		return wait(ctx, delay)
+	}
+	if err := runIncident(t.Context(), db, "run", time.Minute, clock); !errors.Is(err, errRecordConflict) {
+		t.Fatalf("expected transaction conflict, got %v", err)
+	}
+	version, err := ticketVersion(db, "run")
+	if err != nil || version != initialVersion {
+		t.Fatalf("ticket changed without commit evidence: %d, %v", version, err)
 	}
 }

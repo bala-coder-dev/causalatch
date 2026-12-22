@@ -62,6 +62,7 @@ var recordsBucket = []byte("records")
 var runsBucket = []byte("runs")
 var ticketsBucket = []byte("tickets")
 var conflictsBucket = []byte("conflicts")
+var errRecordConflict = errors.New("conflicting runtime record")
 
 func openStore(path string) (*bolt.DB, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
@@ -97,7 +98,8 @@ func putRecord(tx *bolt.Tx, row Record) error {
 		if bytes.Equal(previous, raw) {
 			return nil
 		}
-		return tx.Bucket(conflictsBucket).Put([]byte(row.Run), []byte("Conflicting telemetry IDs were received. The first record was retained."))
+		// Abort any state update in the same transaction as the conflicting record.
+		return errRecordConflict
 	}
 	return bucket.Put(key, raw)
 }

@@ -65,8 +65,11 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 		return Record{ID: id, Run: run, Kind: kind, Label: label, Layer: layer,
 			Source: "helpdesk", Sequence: sequence, At: clock.now().UnixMilli()}
 	}
-	save := func(rows ...Record) error {
+	save := func(ctx context.Context, rows ...Record) error {
 		return db.Update(func(tx *bolt.Tx) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			for _, row := range rows {
 				if err := putRecord(tx, row); err != nil {
 					return err
@@ -78,6 +81,9 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 
 	root := makeRecord("incident", "operation.started", "Triage ticket", "entry")
 	if err := traceUpdate(ctx, db, run, "incident.create", func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tickets := tx.Bucket(ticketsBucket)
 		if tickets.Get([]byte(run)) != nil || tx.Bucket(recordsBucket).Bucket([]byte(run)) != nil {
 			return errors.New("run already exists")
@@ -104,7 +110,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 		terminal := makeRecord("terminal", "incident."+outcome, "Incident "+outcome, "entry")
 		terminal.Parent = root.ID
 		terminal.Failed = outcome == "failed" || outcome == "cancelled"
-		err = errors.Join(err, save(terminal))
+		err = errors.Join(err, save(context.WithoutCancel(ctx), terminal))
 	}()
 	service := makeRecord("shared-mcp", "dependency", "Ticket lookup service", "tool")
 	triage := makeRecord("triage", "operation.started", "Triage agent", "agent")
@@ -115,7 +121,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	first.Operation, first.Parent, first.WaitFor = "ticket-lookup", triage.ID, []string{service.ID}
 	secondBranch := makeRecord("routing-lookup", "operation.started", "Routing lookup", "tool")
 	secondBranch.Parent, secondBranch.WaitFor = routing.ID, []string{service.ID}
-	if err := save(service, triage, routing, first, secondBranch); err != nil {
+	if err := save(ctx, service, triage, routing, first, secondBranch); err != nil {
 		return err
 	}
 
@@ -124,7 +130,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 	routeDone := makeRecord("routing-finished", "operation.finished", "Routing lookup completed", "tool")
 	routeDone.Operation, routeDone.Parent = secondBranch.ID, secondBranch.ID
-	if err := save(routeDone); err != nil {
+	if err := save(ctx, routeDone); err != nil {
 		return err
 	}
 	if err := clock.wait(ctx, 440*time.Millisecond); err != nil {
@@ -134,7 +140,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	failed.Operation, failed.Parent, failed.Failed = first.Operation, first.ID, true
 	retry := makeRecord("lookup-retry", "retry.scheduled", "Retry scheduled", "tool")
 	retry.Operation, retry.Parent = first.Operation, failed.ID
-	if err := save(failed, retry); err != nil {
+	if err := save(ctx, failed, retry); err != nil {
 		return err
 	}
 	if err := clock.wait(ctx, 160*time.Millisecond); err != nil {
@@ -142,7 +148,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 	attempt := makeRecord("lookup-2", "operation.started", "Lookup · attempt 2", "tool")
 	attempt.Operation, attempt.Parent, attempt.WaitFor = first.Operation, retry.ID, []string{service.ID}
-	if err := save(attempt); err != nil {
+	if err := save(ctx, attempt); err != nil {
 		return err
 	}
 	if err := traceWait(ctx, run, clock, 240*time.Millisecond); err != nil {
@@ -152,13 +158,13 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	done.Operation, done.Parent = attempt.Operation, attempt.ID
 	if scenario == "exhausted" {
 		done.Failed, done.Label = true, "Lookup retry exhausted"
-		return save(done)
+		return save(ctx, done)
 	}
 	join := makeRecord("join", "operation.finished", "Agent results joined", "agent")
 	join.Parent, join.WaitFor = root.ID, []string{done.ID, routeDone.ID}
 	requested := makeRecord("write-request", "mutation.requested", "Update ticket assignment", "tool")
 	requested.Parent, requested.Resource, requested.Operation = join.ID, ticketReference, "assign-ticket"
-	if err := save(done, join, requested); err != nil {
+	if err := save(ctx, done, join, requested); err != nil {
 		return err
 	}
 
@@ -198,9 +204,9 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	processed.Parent, processed.Resource, processed.Operation = "write-dispatch", ticketReference, requested.Operation
 	if scenario == "tool-error" {
 		processed.Failed, processed.Label = true, "Assignment rejected"
-		return save(processed)
+		return save(ctx, processed)
 	}
-	if err := save(processed); err != nil {
+	if err := save(ctx, processed); err != nil {
 		return err
 	}
 	committed := makeRecord("write-commit", "mutation.committed", "Ticket assignment updated", "database")
@@ -229,7 +235,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	if errors.Is(err, errRollback) {
 		rollback := makeRecord("rollback", "mutation.rolled_back", "Ticket transaction rolled back", "database")
 		rollback.Parent, rollback.Resource, rollback.Operation, rollback.Failed = processed.ID, ticketReference, requested.Operation, true
-		return save(rollback)
+		return save(context.WithoutCancel(ctx), rollback)
 	}
 	if err != nil {
 		return err
@@ -248,7 +254,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 	verified := makeRecord("verified", "mutation.verified", "Ticket version confirmed", "database")
 	verified.Parent, verified.Resource, verified.Operation, verified.Version = committed.ID, ticketReference, requested.Operation, version
-	if err := save(verified); err != nil {
+	if err := save(context.WithoutCancel(ctx), verified); err != nil {
 		return err
 	}
 	outcome = "completed"

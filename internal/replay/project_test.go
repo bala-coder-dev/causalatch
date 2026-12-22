@@ -56,11 +56,36 @@ func TestMutationOutcomes(t *testing.T) {
 			if got.Outcome != tc.want || got.Verified != tc.verified {
 				t.Fatalf("got %+v", got)
 			}
+			if tc.name == "mismatched verification" && !slices.Contains(got.Missing, "matching_verification_version") {
+				t.Fatal("version mismatch should mark verification incomplete")
+			}
 			slices.Reverse(records)
 			if !reflect.DeepEqual(result, project("run", evidence, nil, true, "missing")) {
 				t.Fatal("replay changed when records were reordered")
 			}
 		})
+	}
+}
+
+func TestConflictingSeedVersionsCannotProveNoCommit(t *testing.T) {
+	version := 2
+	records := []Record{
+		{ID: "seed-a", Kind: "state.seeded", Sequence: 1, Version: 1},
+		{ID: "seed-b", Kind: "state.seeded", Sequence: 2, Version: 2},
+		{ID: "request", Kind: "mutation.requested", Sequence: 3},
+		{ID: "policy", Kind: "policy.evaluated", Parent: "request", Decision: "allowed", Sequence: 4},
+		{ID: "dispatch", Kind: "operation.dispatched", Parent: "policy", Sequence: 5},
+		{ID: "execution", Kind: "operation.executed", Parent: "dispatch", Sequence: 6},
+		{ID: "terminal", Kind: "incident.failed", Sequence: 7},
+	}
+	evidence := RuntimeEvidence{Records: records, TicketVersion: &version}
+	view := project(sampleRun, evidence, nil, true, "disabled")
+	if view.Explanation.Mutations[0].Outcome != "UNKNOWN" || view.Explanation.Complete || !slices.Contains(view.Graph.Issues, Issue{Code: "conflicting_seed_versions"}) {
+		t.Fatal(view.Explanation)
+	}
+	slices.Reverse(records)
+	if !reflect.DeepEqual(view, project(sampleRun, evidence, nil, true, "disabled")) {
+		t.Fatal("reordering conflicting seeds changed the result")
 	}
 }
 

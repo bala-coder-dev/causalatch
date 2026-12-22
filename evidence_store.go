@@ -25,15 +25,28 @@ func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) err
 		}
 		return err
 	}
-	db, err := bolt.Open(r.path, 0600, &bolt.Options{ReadOnly: true, Timeout: 300 * time.Millisecond})
+	timeout := 300 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline))
+		if timeout <= 0 {
+			return context.DeadlineExceeded
+		}
+	}
+	db, err := bolt.Open(r.path, 0600, &bolt.Options{ReadOnly: true, Timeout: timeout})
+	if ctx.Err() != nil {
+		if db != nil {
+			_ = db.Close()
+		}
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if err := ctx.Err(); err != nil {
+	if err := db.View(read); err != nil {
 		return err
 	}
-	return db.View(read)
+	return ctx.Err()
 }
 
 func (r incidentReader) Incident(ctx context.Context, run string) (replay.RuntimeEvidence, error) {
@@ -56,16 +69,25 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 		if conflicts := tx.Bucket(conflictsBucket); conflicts != nil {
 			result.Conflict = conflicts.Get([]byte(run)) != nil
 		}
-		return bucket.ForEach(func(_, data []byte) error {
+		remaining := 8 << 20
+		return bucket.ForEach(func(key, data []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(result.Records) >= replay.MaxEvidence {
+			remaining -= len(data)
+			if len(result.Records) >= replay.MaxEvidence || remaining < 0 {
 				return replay.ErrLimit
 			}
 			var row Record
 			if err := json.Unmarshal(data, &row); err != nil {
 				return err
+			}
+			if row.Run != run || row.ID == "" || row.ID != string(key) {
+				return errors.New("runtime record identity does not match its storage key")
+			}
+			const maxLabelBytes = 256
+			if len(row.ID) > maxLabelBytes || len(row.Kind) > maxLabelBytes {
+				return replay.ErrLimit
 			}
 			result.Records = append(result.Records, replay.Record{
 				ID: row.ID, Kind: row.Kind, Parent: row.Parent, Operation: row.Operation, Resource: row.Resource,
@@ -75,7 +97,10 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 			return nil
 		})
 	})
-	return result, err
+	if err != nil {
+		return replay.RuntimeEvidence{}, err
+	}
+	return result, nil
 }
 
 func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]string, error) {

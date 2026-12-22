@@ -34,28 +34,39 @@ type Engine struct {
 	Telemetry SpanReader
 }
 
-func (e Engine) Replay(ctx context.Context, id string) (Investigation, error) {
+type evidenceSnapshot struct {
+	runtime      RuntimeEvidence
+	spans        []Span
+	runtimeFound bool
+	telemetry    string
+}
+
+func (e Engine) load(ctx context.Context, id string) (evidenceSnapshot, error) {
 	if !ValidID(id, 16) {
-		return Investigation{}, ErrNotFound
+		return evidenceSnapshot{}, ErrNotFound
 	}
 	runtime, err := e.Runtime.Incident(ctx, id)
 	runtimeFound := err == nil
-	if !runtimeFound && !errors.Is(err, ErrNotFound) {
-		return Investigation{}, err
+	if !runtimeFound {
+		if !errors.Is(err, ErrNotFound) {
+			return evidenceSnapshot{}, err
+		}
+		runtime = RuntimeEvidence{}
 	}
 	var spans []Span
 	telemetry := "disabled"
 	if e.Telemetry != nil {
 		spans, err = e.Telemetry.ByRun(ctx, id)
 		if errors.Is(err, ErrLimit) {
-			return Investigation{}, err
+			return evidenceSnapshot{}, err
 		}
 		if err != nil {
+			spans = nil
 			if ctx.Err() != nil {
-				return Investigation{}, ctx.Err()
+				return evidenceSnapshot{}, ctx.Err()
 			}
 			if !runtimeFound {
-				return Investigation{}, ErrUnavailable
+				return evidenceSnapshot{}, ErrUnavailable
 			}
 			telemetry = "unavailable"
 		} else if len(spans) == 0 {
@@ -65,12 +76,41 @@ func (e Engine) Replay(ctx context.Context, id string) (Investigation, error) {
 		}
 	}
 	if !runtimeFound && len(spans) == 0 {
-		return Investigation{}, ErrNotFound
+		return evidenceSnapshot{}, ErrNotFound
 	}
 	if err := ctx.Err(); err != nil {
+		return evidenceSnapshot{}, err
+	}
+	if len(runtime.Records) > MaxEvidence || len(spans) > MaxEvidence {
+		return evidenceSnapshot{}, ErrLimit
+	}
+	const maxDependencies = 4 * MaxEvidence
+	remaining := maxDependencies
+	for _, record := range runtime.Records {
+		remaining -= len(record.WaitFor)
+		if remaining < 0 {
+			return evidenceSnapshot{}, ErrLimit
+		}
+	}
+	for _, span := range spans {
+		remaining -= len(span.Links)
+		if remaining < 0 {
+			return evidenceSnapshot{}, ErrLimit
+		}
+	}
+	return evidenceSnapshot{runtime, spans, runtimeFound, telemetry}, nil
+}
+
+func (e Engine) Replay(ctx context.Context, id string) (Investigation, error) {
+	evidence, err := e.load(ctx, id)
+	if err != nil {
 		return Investigation{}, err
 	}
-	return project(id, runtime, spans, runtimeFound, telemetry), nil
+	return evidence.project(id), ctx.Err()
+}
+
+func (e evidenceSnapshot) project(id string) Investigation {
+	return project(id, e.runtime, e.spans, e.runtimeFound, e.telemetry)
 }
 
 func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telemetry string) Investigation {
@@ -99,7 +139,7 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 		terminal = terminals[0].Kind
 		explanation.Outcome = terminal
 		explanation.TerminalEvidence = recordNode(terminals[0].ID)
-		explanation.Complete = true
+		explanation.Complete = telemetry == "present" || telemetry == "disabled"
 		explanation.Confidence = "authoritative_terminal_record"
 	} else if len(terminals) > 1 || runtime.Conflict {
 		graph.Issues = append(graph.Issues, Issue{Code: "conflicting_runtime_evidence"})

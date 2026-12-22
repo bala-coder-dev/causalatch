@@ -16,6 +16,35 @@ type unreliableSpans struct{ err error }
 func (s unreliableSpans) ByRun(context.Context, string) ([]Span, error)   { return nil, s.err }
 func (s unreliableSpans) ByTrace(context.Context, string) ([]Span, error) { return nil, s.err }
 
+type partialSpans struct{ err error }
+
+func (s partialSpans) ByRun(context.Context, string) ([]Span, error) {
+	return []Span{{Ref: Ref{sampleRun, "0000000000000001"}, StartNS: 1, EndNS: 2}}, s.err
+}
+
+func (s partialSpans) ByTrace(ctx context.Context, id string) ([]Span, error) {
+	return s.ByRun(ctx, id)
+}
+
+func TestReadErrorsCannotSupplyEvidence(t *testing.T) {
+	broken := partialSpans{errors.New("response ended unexpectedly")}
+	view, err := (Engine{Runtime: runtimeFixture{}, Telemetry: broken}).Replay(t.Context(), sampleRun)
+	if err != nil || view.Explanation.TelemetryEvidence != "unavailable" || view.Explanation.Complete || len(view.Graph.Nodes) != 1 {
+		t.Fatalf("partial telemetry included: %+v, %v", view, err)
+	}
+	view, err = (Engine{Runtime: runtimeFixture{ErrNotFound}, Telemetry: partialSpans{}}).Replay(t.Context(), sampleRun)
+	if err != nil || view.Explanation.RuntimeEvidence != "missing" || len(view.Graph.Nodes) != 1 || view.Graph.Nodes[0].Source != "otel" {
+		t.Fatalf("partial runtime included: %+v, %v", view, err)
+	}
+}
+
+func TestReplayBoundsDependencyFanout(t *testing.T) {
+	spans := benchmarkSpans{{Ref: Ref{sampleRun, "0000000000000001"}, Links: make([]Ref, 4*MaxEvidence+1)}}
+	if _, err := (Engine{Runtime: runtimeFixture{}, Telemetry: spans}).Replay(t.Context(), sampleRun); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected dependency limit, got %v", err)
+	}
+}
+
 func TestReplayStorageFailureBoundaries(t *testing.T) {
 	opaque := errors.New("private storage error")
 	for _, tc := range []struct {
