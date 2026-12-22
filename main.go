@@ -22,9 +22,10 @@ func execute() (result error) {
 	inspect := flag.String("inspect", "", "read an existing run by ID")
 	protocol := flag.String("telemetry", "", "export OTLP via http or grpc")
 	listen := flag.String("listen", "", "serve the investigation API at a loopback address")
+	webDir := flag.String("console-dir", "", "serve an authenticated frontend build")
 	flag.Parse()
 	if *listen != "" {
-		return serveInvestigation(*listen, *path)
+		return serveInvestigation(*listen, *path, *webDir)
 	}
 	var deadline time.Duration
 	switch *mode {

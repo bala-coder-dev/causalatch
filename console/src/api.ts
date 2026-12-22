@@ -91,9 +91,29 @@ export class RequestError extends Error {
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch('/api/v1' + path, { credentials: 'same-origin', cache: 'no-store', ...init })
-  if (!response.ok) throw new RequestError(response.status)
+  guard(response,path)
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+function guard(response: Response, path: string) {
+  if (response.status===401&&path!=='/session') window.dispatchEvent(new Event('console-session-ended'))
+  if (!response.ok) throw new RequestError(response.status)
+}
+
+export function incidentLoader(id:string) {
+  let etag: string | null = null
+  let snapshot: Incident | undefined
+  const path=`/incidents/${id}`
+  return async (signal:AbortSignal):Promise<Incident>=>{
+    const response=await fetch('/api/v1'+path,{credentials:'same-origin',cache:'no-store',signal,
+      headers:etag?{'If-None-Match':etag}:undefined})
+    if(response.status===304&&snapshot)return snapshot
+    guard(response,path)
+    snapshot=await response.json() as Incident
+    etag=response.headers.get('ETag')
+    return snapshot
+  }
 }
 
 export function label(value: string) {

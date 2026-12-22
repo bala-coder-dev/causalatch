@@ -10,14 +10,15 @@ import (
 	"os/signal"
 	"time"
 
+	"causalatch/internal/console"
 	"causalatch/internal/replay"
 	"causalatch/internal/telemetry"
 )
 
-func serveInvestigation(addr, path string) error {
+func serveInvestigation(addr, path, webDir string) error {
 	host, _, err := net.SplitHostPort(addr)
 	ip := net.ParseIP(host)
-	if err != nil || ip == nil || !ip.IsLoopback() {
+	if err != nil || (webDir == "" && (ip == nil || !ip.IsLoopback())) {
 		return errors.New("investigation API requires a loopback address")
 	}
 	engine := replay.Engine{Runtime: incidentReader{path}}
@@ -31,9 +32,16 @@ func serveInvestigation(addr, path string) error {
 			Client: &http.Client{Timeout: 5 * time.Second},
 		}}
 	}
+	handler := engine.Handler()
+	if webDir != "" {
+		handler, err = console.Handler(handler, os.DirFS(webDir), os.Getenv("CAUSALATCH_CONSOLE_ORIGIN"), os.Getenv("CAUSALATCH_CONSOLE_PASSWORD"))
+		if err != nil {
+			return err
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	server := &http.Server{Addr: addr, Handler: engine.Handler(), ReadHeaderTimeout: 3 * time.Second,
+	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

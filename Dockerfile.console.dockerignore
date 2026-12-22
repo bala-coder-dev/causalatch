@@ -1,0 +1,12 @@
+*
+!*.go
+!go.mod
+!go.sum
+!internal
+!internal/**
+!console
+!console/**
+console/node_modules
+console/dist
+console/test-results
+console/playwright-report

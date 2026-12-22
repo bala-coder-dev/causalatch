@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Activity, Boxes, ChevronRight, Search, ShieldCheck } from 'lucide-react'
+import { Activity, Boxes, ChevronRight, LogOut, Search, ShieldCheck } from 'lucide-react'
 import { Investigation } from './Investigation'
 import { Dashboard } from './Dashboard'
+import { Session } from './Session'
 import { runPattern } from './api'
 
 export function useLocation() {
@@ -19,7 +20,9 @@ export function useLocation() {
   return { location, navigate }
 }
 
-export function App() {
+export function App() { return <Session>{signOut=><Console signOut={signOut}/>}</Session> }
+
+function Console({ signOut }: {signOut:()=>void}) {
   const { location, navigate } = useLocation()
   const [run, setRun] = useState('')
   const [error, setError] = useState('')
@@ -40,10 +43,10 @@ export function App() {
     <div className="shell-content">
       <header className="topbar">
         <div className="crumb">Workspace <ChevronRight size={14}/> <strong>Incidents</strong>{active && <><ChevronRight size={14}/><span className="mono">{active.slice(0,8)}</span></>}</div>
-        <form onSubmit={search} className="global-search">
+        <div className="header-actions"><form onSubmit={search} className="global-search">
           <Search size={15}/><input aria-label="Go to run ID" placeholder="Go to run ID" value={run} onChange={e=>setRun(e.target.value)}/>
           <button className="key" aria-label="Open run">↵</button>
-        </form>
+        </form><button className="icon-button" onClick={signOut} aria-label="Sign out"><LogOut size={16}/></button></div>
       </header>
       <main>{error&&<p role="alert" className="notice warn">{error}</p>}
         {active ? <Investigation key={active} id={active} location={location} navigate={navigate}/> : <Dashboard navigate={navigate}/>}

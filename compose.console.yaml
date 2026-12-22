@@ -1,0 +1,22 @@
+services:
+  console:
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+    command: ["-listen", "0.0.0.0:8090", "-console-dir", "/console", "-db", "/data/causalatch.db"]
+    environment:
+      CAUSALATCH_CONSOLE_PASSWORD: ${CAUSALATCH_CONSOLE_PASSWORD:?Set a console password of at least 16 bytes}
+      CAUSALATCH_CONSOLE_ORIGIN: ${CAUSALATCH_CONSOLE_ORIGIN:-http://127.0.0.1:8090}
+      CLICKHOUSE_URL: http://clickhouse:8123/
+      CLICKHOUSE_USER: default
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./data:/data:ro
+    networks: [storage]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    read_only: true
+    mem_limit: 512m
+    restart: unless-stopped

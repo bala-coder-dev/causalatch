@@ -1,6 +1,6 @@
-import { useCallback, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { ArrowLeft, Copy, RotateCw } from 'lucide-react'
-import { api, duration, label, stamp, type Incident } from './api'
+import { incidentLoader, duration, label, stamp, type Incident } from './api'
 import { CausalGraph } from './Graph'
 import { Status } from './Dashboard'
 import { Explanation } from './Explanation'
@@ -41,8 +41,8 @@ export function Inspector({ incident, selected, select }: { incident: Incident; 
 }
 
 export function Investigation({ id, location, navigate }: {id:string;location:string;navigate:(path:string,replace?:boolean)=>void}) {
-  const load=useCallback((signal:AbortSignal)=>api<Incident>(`/incidents/${id}`,{signal}),[id])
-  const {data,error,refresh}=useResource(load)
+  const load=useMemo(()=>incidentLoader(id),[id])
+  const {data,error,refresh}=useResource(load,6000)
   const [copy,setCopy]=useState('')
   const params=new URLSearchParams(location.split('?')[1])
   const selected=params.get('selection')??''
@@ -65,7 +65,7 @@ export function Investigation({ id, location, navigate }: {id:string;location:st
     <header className="page-heading"><div><h1>Investigation</h1><div className="id-row"><code>{id}</code>
       <button className="icon-button" aria-label="Copy incident ID" onClick={()=>navigator.clipboard.writeText(id).then(()=>setCopy('Copied')).catch(()=>setCopy('Clipboard unavailable'))}><Copy size={14}/></button>
       <span className="subtle" role="status">{copy}</span></div></div>
-      <button className="button" onClick={refresh}><RotateCw size={15}/> Refresh</button></header>
+      <div className="refresh-group"><span className="subtle">Polls every 6 s</span><button className="button" onClick={refresh}><RotateCw size={15}/> Refresh</button></div></header>
     {error&&<p role="alert" className="notice bad">{error}{data&&' Showing the last successful refresh.'}</p>}
     {!data&&!error&&<p className="panel empty" role="status">Loading incident…</p>}
     {data&&<>

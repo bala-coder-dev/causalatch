@@ -20,10 +20,11 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, interv
         }
       } finally {
         if (interval && !controller.signal.aborted) {
-          timer = setTimeout(() => {
+          const tick=()=>{
             if (document.visibilityState !== 'hidden') void fetchNext()
-            else timer = setTimeout(fetchNext, interval)
-          }, interval)
+            else timer=setTimeout(tick,interval)
+          }
+          timer=setTimeout(tick,interval)
         }
       }
     }

@@ -2,8 +2,10 @@ package replay
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -108,8 +110,26 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request) {
 	case "explanation":
 		reply(w, 200, result.Explanation)
 	default:
-		reply(w, 200, result)
+		snapshotReply(w, request, result)
 	}
+}
+
+func snapshotReply(w http.ResponseWriter, r *http.Request, v Investigation) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		failed(w, err)
+		return
+	}
+	etag := fmt.Sprintf("\"%x\"", sha256.Sum256(body))
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(body)
 }
 
 func failed(w http.ResponseWriter, err error) {
