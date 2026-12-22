@@ -1,10 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	bolt "go.etcd.io/bbolt"
+	"slices"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -34,12 +37,28 @@ func runtimeTracer(ctx context.Context, protocol string) (*sdk.TracerProvider, e
 	)), nil
 }
 
-// Export the durable runtime evidence using its original event times and record IDs.
+func startIncidentSpan(ctx context.Context, tracer trace.Tracer, id string, start time.Time) (context.Context, trace.Span) {
+	return tracer.Start(ctx, "invoke_agent",
+		trace.WithTimestamp(start.Truncate(time.Millisecond)),
+		trace.WithAttributes(attribute.String("causalatch.run_id", id),
+			attribute.String("causalatch.record_id", "incident"),
+			attribute.String("gen_ai.operation.name", "invoke_agent")))
+}
+
+// Evidence spans describe durable points. Execution spans carry measured durations.
 func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 	parents := map[string]context.Context{"incident": ctx}
-	records := make(map[string]Record, len(replay.Records))
-	for _, record := range replay.Records {
+	ordered := slices.Clone(replay.Records)
+	slices.SortFunc(ordered, func(a, b Record) int {
+		return cmp.Or(cmp.Compare(a.At, b.At), cmp.Compare(a.Sequence, b.Sequence), cmp.Compare(a.ID, b.ID))
+	})
+	records := make(map[string]Record, len(ordered))
+	for _, record := range ordered {
 		records[record.ID] = record
+		if record.ID == "incident" {
+			trace.SpanFromContext(ctx).AddEvent(record.Kind, trace.WithTimestamp(time.UnixMilli(record.At)),
+				trace.WithAttributes(attribute.String("causalatch.event_kind", record.Kind)))
+		}
 	}
 	var emit func(Record)
 	emit = func(record Record) {
@@ -64,6 +83,8 @@ func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 			attribute.String("causalatch.run_id", replay.ID),
 			attribute.String("causalatch.record_id", record.ID),
 			attribute.String("causalatch.event_kind", record.Kind),
+			attribute.Int("causalatch.sequence", record.Sequence),
+			attribute.Bool("causalatch.evidence_point", true),
 		))
 		parents[record.ID] = next
 		if name == "execute_tool" {
@@ -81,7 +102,7 @@ func traceEvidence(ctx context.Context, tracer trace.Tracer, replay Snapshot) {
 		span.AddEvent(record.Kind, trace.WithTimestamp(at))
 		span.End(trace.WithTimestamp(at))
 	}
-	for _, record := range replay.Records {
+	for _, record := range ordered {
 		emit(record)
 	}
 }

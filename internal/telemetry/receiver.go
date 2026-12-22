@@ -106,7 +106,7 @@ func (r *Receiver) export(w http.ResponseWriter, req *http.Request) {
 	response := &collector.ExportTraceServiceResponse{}
 	if rejected > 0 {
 		r.logger.Warn("invalid spans rejected", "count", rejected)
-		response.PartialSuccess = &collector.ExportTracePartialSuccess{RejectedSpans: int64(rejected), ErrorMessage: "invalid identity or timestamps"}
+		response.PartialSuccess = &collector.ExportTracePartialSuccess{RejectedSpans: int64(rejected), ErrorMessage: "invalid span identity, relationship, timestamp, or duplicate identity"}
 	}
 	write(200, response)
 }

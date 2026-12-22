@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +41,9 @@ func pair(t *testing.T) (*collector.ExportTraceServiceRequest, []byte) {
 	now := uint64(time.Now().UnixNano())
 	parent := &trace.Span{TraceId: id, SpanId: []byte("parent01"), Name: "invoke_agent", StartTimeUnixNano: now, EndTimeUnixNano: now + 100}
 	child := &trace.Span{TraceId: id, SpanId: []byte("child001"), ParentSpanId: parent.SpanId, Name: "chat", StartTimeUnixNano: now + 5, EndTimeUnixNano: now + 80,
-		Attributes: []*common.KeyValue{key("causalatch.run_id", hex.EncodeToString(id)), key("gen_ai.request.model", "fixture-model"), key("gen_ai.input.messages", marker), key("gen_ai.tool.name", marker),
+		Attributes: []*common.KeyValue{key("causalatch.run_id", hex.EncodeToString(id)), key("causalatch.record_id", "lookup-2"), key("gen_ai.request.model", "fixture-model"), key("gen_ai.input.messages", marker), key("gen_ai.tool.name", marker),
 			{Key: "gen_ai.usage.input_tokens", Value: &common.AnyValue{Value: &common.AnyValue_IntValue{IntValue: 42}}}},
+		Links:  []*trace.Span_Link{{TraceId: id, SpanId: parent.SpanId}},
 		Status: &trace.Status{Code: trace.Status_STATUS_CODE_ERROR, Message: marker},
 		Events: []*trace.Span_Event{{Name: "retry.scheduled", TimeUnixNano: now + 20, Attributes: []*common.KeyValue{key("exception.message", marker)}}},
 	}
@@ -131,12 +133,16 @@ func TestComposePipeline(t *testing.T) {
 	for _, protocol := range []string{"http", "grpc"} {
 		t.Run(protocol, func(t *testing.T) {
 			req, id := pair(t)
+			addPrivacyFixtures(req, id)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			switch protocol {
-			case "http":
-				body, _ := proto.Marshal(req)
-				for range 2 {
+			send := func() {
+				switch protocol {
+				case "http":
+					body, err := proto.Marshal(req)
+					if err != nil {
+						t.Fatal(err)
+					}
 					request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:4318/v1/traces", bytes.NewReader(body))
 					if err != nil {
 						t.Fatal(err)
@@ -148,20 +154,58 @@ func TestComposePipeline(t *testing.T) {
 					}
 					result, readErr := io.ReadAll(response.Body)
 					response.Body.Close()
-					if readErr != nil || response.StatusCode != 200 || bytes.Contains(result, []byte(marker)) {
+					assertPrivate(t, string(result))
+					if readErr != nil || response.StatusCode != 200 {
 						t.Fatalf("HTTP export status %d, read %v", response.StatusCode, readErr)
 					}
-				}
-			case "grpc":
-				conn, err := grpc.NewClient("127.0.0.1:4317", grpc.WithTransportCredentials(insecure.NewCredentials()))
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer conn.Close()
-				for range 2 {
+				case "grpc":
+					conn, err := grpc.NewClient("127.0.0.1:4317", grpc.WithTransportCredentials(insecure.NewCredentials()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer conn.Close()
 					reply, err := collector.NewTraceServiceClient(conn).Export(ctx, req)
 					if err != nil || reply.GetPartialSuccess().GetRejectedSpans() != 0 {
 						t.Fatalf("gRPC export: %v", err)
+					}
+					assertPrivate(t, reply.String())
+				}
+			}
+			stored := func() int {
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/metrics", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := http.DefaultClient.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				if err != nil || response.StatusCode != 200 {
+					t.Fatal("normalizer metrics unavailable", err)
+				}
+				for _, line := range strings.Split(string(result), "\n") {
+					if raw, ok := strings.CutPrefix(line, "causalatch_spans_stored_total "); ok {
+						value, err := strconv.Atoi(raw)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return value
+					}
+				}
+				t.Fatal("stored counter missing")
+				return 0
+			}
+			baseline := stored()
+			spans := 2 + len(privateFixtures)
+			for delivery := 1; delivery <= 2; delivery++ {
+				send()
+				for stored() < baseline+delivery*spans {
+					select {
+					case <-ctx.Done():
+						t.Fatal("delivery did not reach ClickHouse")
+					case <-time.After(100 * time.Millisecond):
 					}
 				}
 			}
@@ -178,7 +222,7 @@ func TestComposePipeline(t *testing.T) {
 			traceID := hex.EncodeToString(id)
 			where := " WHERE trace_id = '" + traceID + "'"
 			for {
-				if query("SELECT count() FROM causalatch.spans FINAL"+where) == "2" {
+				if query("SELECT count() FROM causalatch.spans FINAL"+where) == strconv.Itoa(2+len(privateFixtures)) {
 					break
 				}
 				select {
@@ -188,9 +232,37 @@ func TestComposePipeline(t *testing.T) {
 				}
 			}
 			out := query("SELECT * FROM causalatch.spans FINAL" + where + " FORMAT JSONEachRow")
-			if strings.Contains(out, marker) || !strings.Contains(out, "retry.scheduled") || !strings.Contains(out, hex.EncodeToString([]byte("parent01"))) {
-				t.Fatalf("unexpected persisted evidence: %s", out)
+			assertPrivate(t, out)
+			if !strings.Contains(out, "retry.scheduled") {
+				t.Fatal("retry evidence missing")
 			}
+			parentID := hex.EncodeToString([]byte("parent01"))
+			if query("SELECT count() FROM causalatch.spans FINAL"+where+" AND parent_span_id = '"+parentID+"' AND record_id = 'lookup-2' AND arrayExists(link -> link.trace_id = trace_id AND link.span_id = parent_span_id, links)") != "1" {
+				t.Fatal("parent, link or record correlation missing")
+			}
+			// Exercise the normalizer error response and its logs with producer text as malformed input.
+			post, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8080/v1/traces", strings.NewReader(strings.Join(privateFixtures, " ")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			post.Header.Set("Content-Type", "application/json")
+			response, err := http.DefaultClient.Do(post)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil || response.StatusCode != 400 {
+				t.Fatalf("invalid payload status %d: %v", response.StatusCode, err)
+			}
+			assertPrivate(t, string(result))
+			cmd := exec.CommandContext(ctx, "docker", "compose", "logs", "--no-color", "normalizer")
+			cmd.Dir = "../.."
+			logs, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatal("cannot inspect normalizer logs", err)
+			}
+			assertPrivate(t, string(logs))
 			count := query("SELECT count() FROM causalatch.spans FINAL WHERE run_id = '" + traceID + "'")
 			if count != "1" {
 				t.Fatalf("incident query count: %s", count)

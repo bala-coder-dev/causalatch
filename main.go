@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -48,6 +47,7 @@ func execute() (result error) {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
+		var runtimeEnd time.Time
 		if *protocol != "" {
 			provider, err := runtimeTracer(ctx, *protocol)
 			if err != nil {
@@ -60,11 +60,7 @@ func execute() (result error) {
 			}()
 			tracer := provider.Tracer("causalatch/runtime")
 			var root trace.Span
-			ctx, root = tracer.Start(ctx, "invoke_agent", trace.WithAttributes(
-				attribute.String("causalatch.run_id", id),
-				attribute.String("causalatch.record_id", "incident"),
-				attribute.String("gen_ai.operation.name", "invoke_agent"),
-			))
+			ctx, root = startIncidentSpan(ctx, tracer, id, time.Now())
 			defer func() {
 				if evidence, err := snapshot(db, id); err == nil {
 					traceEvidence(ctx, tracer, evidence)
@@ -72,10 +68,12 @@ func execute() (result error) {
 				if result != nil {
 					root.SetStatus(codes.Error, "")
 				}
-				root.End()
+				root.End(trace.WithTimestamp(runtimeEnd))
 			}()
 		}
-		if err := simulate(ctx, db, id, deadline, realClock, *scenario); err != nil {
+		err = simulate(ctx, db, id, deadline, realClock, *scenario)
+		runtimeEnd = time.Now()
+		if err != nil {
 			return fmt.Errorf("run %s: %w", id, err)
 		}
 	}

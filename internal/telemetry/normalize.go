@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math"
-	"regexp"
+
 	"strings"
 
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
+	trace "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 type Event struct {
@@ -42,45 +43,148 @@ type Span struct {
 	Links        []Link         `json:"links"`
 }
 
-var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,95}$`)
-var runID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+// Only code-reviewed labels can be persisted. Unknown labels are blanked.
+const evidenceKinds = "operation.started operation.finished operation.dispatched operation.executed dependency retry.scheduled policy.evaluated state.seeded mutation.requested mutation.committed mutation.rolled_back mutation.verified incident.completed incident.failed incident.denied incident.cancelled"
 
-func metadata(value string) string {
-	lower := strings.ToLower(value)
-	if !identifier.MatchString(value) || strings.Contains(lower, "secret") ||
-		strings.Contains(lower, "password") || strings.Contains(lower, "bearer") ||
-		strings.Contains(lower, "api_key") || strings.Contains(lower, "apikey") ||
-		strings.Contains(lower, "sk-") || strings.Contains(lower, "ghp_") ||
-		strings.HasPrefix(lower, "eyj") || strings.HasPrefix(lower, "akia") {
+func permitted(value, vocabulary string) string {
+	if value == "" || strings.ContainsRune(value, ' ') {
 		return ""
 	}
-	return value
+	if strings.Contains(" "+vocabulary+" ", " "+value+" ") {
+		return value
+	}
+	return ""
 }
 
-func attributes(values []*common.KeyValue) map[string]any {
+func runIdentifier(value string) bool {
+	if len(value) != 32 || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && validID(decoded, 16)
+}
+
+var labelCatalog = map[string]string{
+	"service.name":           "causalatch-runtime fixture unknown_service",
+	"service.version":        "1.0",
+	"telemetry.sdk.name":     "opentelemetry",
+	"telemetry.sdk.language": "go",
+	"telemetry.sdk.version":  "1.40.0",
+	"causalatch.record_id":   "incident seed terminal shared-mcp triage routing lookup-1 routing-lookup routing-finished lookup-timeout lookup-retry lookup-2 lookup-finished join write-request write-decision write-dispatch write-execution write-commit rollback verified",
+	"causalatch.event_kind":  evidenceKinds,
+	"causalatch.decision":    "allowed denied",
+	"gen_ai.operation.name":  "invoke_agent create_agent chat execute_tool embeddings text_completion generate_content",
+	"gen_ai.provider.name":   "openai anthropic aws.bedrock azure.ai.inference gcp.vertex_ai",
+	"gen_ai.request.model":   "fixture-model gpt-4o gpt-4o-mini",
+	"gen_ai.response.model":  "fixture-model gpt-4o gpt-4o-mini",
+	"gen_ai.tool.name":       "ticket_lookup",
+	"error.type":             "timeout cancelled",
+}
+
+type attributeLocation int
+
+const (
+	resourceMetadata attributeLocation = iota
+	spanMetadata
+	eventMetadata
+)
+
+func attributes(values []*common.KeyValue, location attributeLocation) map[string]any {
 	out := make(map[string]any)
 	for _, item := range values {
 		key, value := item.GetKey(), item.GetValue()
+		resourceKey := strings.HasPrefix(key, "service.") || strings.HasPrefix(key, "telemetry.sdk.")
+		if (location == resourceMetadata) != resourceKey {
+			continue
+		}
+		if location == eventMetadata && key != "causalatch.event_kind" && key != "error.type" {
+			continue
+		}
 		switch key {
 		case "causalatch.run_id":
-			if id := value.GetStringValue(); runID.MatchString(id) {
+			if id := value.GetStringValue(); runIdentifier(id) {
 				out[key] = id
 			}
-		case "service.name", "service.version", "telemetry.sdk.name", "telemetry.sdk.language", "telemetry.sdk.version",
-			"causalatch.record_id", "causalatch.event_kind", "causalatch.decision",
-			"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model",
-			"gen_ai.tool.name", "error.type":
-			if safe := metadata(value.GetStringValue()); safe != "" {
-				out[key] = safe
-			}
 		case "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "causalatch.ticket_version",
-			"causalatch.deadline_ms", "causalatch.elapsed_ms":
+			"causalatch.deadline_ms", "causalatch.elapsed_ms", "causalatch.sequence":
 			if num, ok := value.GetValue().(*common.AnyValue_IntValue); ok && num.IntValue >= 0 {
 				out[key] = num.IntValue
+			}
+		case "causalatch.evidence_point":
+			if value.GetBoolValue() {
+				out[key] = true
+			}
+		default:
+			if safe := permitted(value.GetStringValue(), labelCatalog[key]); safe != "" {
+				out[key] = safe
 			}
 		}
 	}
 	return out
+}
+
+func validSpan(source *trace.Span) bool {
+	start, end := source.GetStartTimeUnixNano(), source.GetEndTimeUnixNano()
+	traceID, spanID, parent := source.GetTraceId(), source.GetSpanId(), source.GetParentSpanId()
+	if !validID(traceID, 16) || !validID(spanID, 8) || start == 0 || end < start || end > math.MaxInt64 {
+		return false
+	}
+	if len(parent) != 0 && (!validID(parent, 8) || bytes.Equal(parent, spanID)) {
+		return false
+	}
+	for _, event := range source.GetEvents() {
+		at := event.GetTimeUnixNano()
+		if at < start || at > end {
+			return false
+		}
+	}
+	for _, link := range source.GetLinks() {
+		if !validID(link.GetTraceId(), 16) || !validID(link.GetSpanId(), 8) ||
+			(bytes.Equal(link.GetTraceId(), traceID) && bytes.Equal(link.GetSpanId(), spanID)) {
+			return false
+		}
+	}
+	return true
+}
+
+type identity struct{ trace, span string }
+
+// Parent IDs refer to the same trace. Missing parents can arrive in later batches.
+func rejectParentCycles(rows []Span, indices map[identity]int) ([]Span, int) {
+	state := make([]uint8, len(rows))
+	cyclic := make([]bool, len(rows))
+	var path []int
+	for start := range rows {
+		path = path[:0]
+		for i := start; state[i] == 0; {
+			state[i] = 1
+			path = append(path, i)
+			parent, found := indices[identity{rows[i].TraceID, rows[i].ParentID}]
+			if !found {
+				break
+			}
+			if state[parent] == 1 {
+				for j := len(path) - 1; j >= 0; j-- {
+					cyclic[path[j]] = true
+					if path[j] == parent {
+						break
+					}
+				}
+				break
+			}
+			i = parent
+		}
+		for _, i := range path {
+			state[i] = 2
+		}
+	}
+	kept := rows[:0]
+	for i, row := range rows {
+		if !cyclic[i] {
+			kept = append(kept, row)
+		}
+	}
+	return kept, len(rows) - len(kept)
 }
 
 func validID(id []byte, size int) bool {
@@ -90,40 +194,44 @@ func validID(id []byte, size int) bool {
 func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
 	var rows []Span
 	rejected := 0
+	indices := make(map[identity]int)
 	for _, resource := range req.GetResourceSpans() {
-		res := attributes(resource.GetResource().GetAttributes())
+		res := attributes(resource.GetResource().GetAttributes(), resourceMetadata)
 		service, _ := res["service.name"].(string)
 		for _, scope := range resource.GetScopeSpans() {
 			for _, source := range scope.GetSpans() {
 				start, end := source.GetStartTimeUnixNano(), source.GetEndTimeUnixNano()
 				parent := source.GetParentSpanId()
-				if !validID(source.GetTraceId(), 16) || !validID(source.GetSpanId(), 8) ||
-					(len(parent) != 0 && (!validID(parent, 8) || bytes.Equal(parent, source.GetSpanId()))) ||
-					start == 0 || end < start || end > math.MaxInt64 {
+				if !validSpan(source) {
 					rejected++
 					continue
 				}
-				attrs := attributes(source.GetAttributes())
+				key := identity{hex.EncodeToString(source.GetTraceId()), hex.EncodeToString(source.GetSpanId())}
+				if _, exists := indices[key]; exists {
+					rejected++
+					continue
+				}
+				indices[key] = len(rows)
+				attrs := attributes(source.GetAttributes(), spanMetadata)
 				run, _ := attrs["causalatch.run_id"].(string)
 				record, _ := attrs["causalatch.record_id"].(string)
 				row := Span{
-					TraceID: hex.EncodeToString(source.GetTraceId()), SpanID: hex.EncodeToString(source.GetSpanId()),
+					TraceID: key.trace, SpanID: key.span,
 					ParentID: hex.EncodeToString(parent), RunID: run, RecordID: record, Service: service,
-					Name: metadata(source.GetName()), Kind: int32(source.GetKind()), Status: int32(source.GetStatus().GetCode()),
-					Start: start, End: end, Scope: metadata(scope.GetScope().GetName()), ScopeVersion: metadata(scope.GetScope().GetVersion()),
+					Name: permitted(source.GetName(), evidenceKinds+" invoke_agent create_agent chat execute_tool embeddings text_completion generate_content policy.deadline_check incident.create policy.evaluate_and_dispatch database.commit database.verify tool.retry_attempt"), Kind: int32(source.GetKind()), Status: int32(source.GetStatus().GetCode()),
+					Start: start, End: end, Scope: permitted(scope.GetScope().GetName(), "causalatch/runtime fixture/test"), ScopeVersion: permitted(scope.GetScope().GetVersion(), "1.0"),
 					Resource: res, Attributes: attrs, Events: []Event{}, Links: []Link{},
 				}
 				for _, event := range source.GetEvents() {
-					row.Events = append(row.Events, Event{metadata(event.GetName()), event.GetTimeUnixNano(), attributes(event.GetAttributes())})
+					row.Events = append(row.Events, Event{permitted(event.GetName(), evidenceKinds+" exception"), event.GetTimeUnixNano(), attributes(event.GetAttributes(), eventMetadata)})
 				}
 				for _, link := range source.GetLinks() {
-					if validID(link.GetTraceId(), 16) && validID(link.GetSpanId(), 8) {
-						row.Links = append(row.Links, Link{hex.EncodeToString(link.GetTraceId()), hex.EncodeToString(link.GetSpanId())})
-					}
+					row.Links = append(row.Links, Link{hex.EncodeToString(link.GetTraceId()), hex.EncodeToString(link.GetSpanId())})
 				}
 				rows = append(rows, row)
 			}
 		}
 	}
-	return rows, rejected
+	rows, cycles := rejectParentCycles(rows, indices)
+	return rows, rejected + cycles
 }

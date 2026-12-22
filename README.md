@@ -47,13 +47,15 @@ $denied = go run . -telemetry grpc -deadline tight | ConvertFrom-Json
 
 $run.ticketVersion
 $denied.ticketVersion
-docker compose exec -T clickhouse clickhouse-client --query "SELECT trace_id, span_id, parent_span_id, operation_name, duration_ns FROM causalatch.spans FINAL WHERE run_id = '$($run.replay.id)' ORDER BY start_ns"
+docker compose exec -T clickhouse clickhouse-client --query "SELECT trace_id, span_id, parent_span_id, operation_name, start_ns, duration_ns, span_attributes FROM causalatch.spans FINAL WHERE run_id = '$($run.replay.id)' ORDER BY start_ns"
 Invoke-RestMethod http://127.0.0.1:8080/metrics
 ```
 
 Collector health returns HTTP 200 and storage readiness returns HTTP 204. Ticket versions are 2 and 1. Poll the ClickHouse query for a few seconds while Collector batches arrive. The runtime CLI runs on the host and uses bbolt for its authoritative ticket and event database. If your terminal lacks Go on PATH, replace `go` with the full executable path.
 
-Run the real protocol integration tests against the running Compose project:
+Historical evidence has a zero duration and carries `causalatch.evidence_point` and `causalatch.sequence`. Unknown metadata labels are omitted or stored as empty strings. The stricter catalog applies to new ingestion.
+
+The default Go suite runs unit tests and skips the live pipeline. Run the live tests explicitly against Compose using the commands below.
 
 ```powershell
 go test ./...
@@ -62,6 +64,8 @@ go test -count=1 -v ./internal/telemetry -run TestComposePipeline
 Remove-Item Env:CAUSALATCH_INTEGRATION
 docker compose down
 ```
+
+[Telemetry CI](.github/workflows/phase-2.yml) runs formatting, unit tests, vet and module verification separately from the live Compose tests. The integration job cleans up its disposable stack even after failure.
 
 ClickHouse data survives `docker compose down`. See [the architecture](ARCHITECTURE.md) for privacy, identity and retry semantics.
 
