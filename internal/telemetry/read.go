@@ -51,6 +51,14 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 		strconv.Itoa(replay.MaxEvidence+1)+" FORMAT JSONEachRow")
 	query.Set("param_id", id)
 	query.Set("output_format_json_quote_64bit_integers", "0")
+	// FINAL and a large store can use many workers even for a small result.
+	// Leave headroom for concurrent investigations and background merges.
+	query.Set("max_threads", "2")
+	query.Set("max_final_threads", "2")
+	query.Set("max_memory_usage", strconv.Itoa(128<<20))
+	query.Set("max_execution_time", "5")
+	query.Set("timeout_before_checking_execution_speed", "0")
+	query.Set("cancel_http_readonly_queries_on_client_close", "1")
 	req.URL.RawQuery = query.Encode()
 	req.SetBasicAuth(r.User, r.Password)
 	response, err := r.Client.Do(req)

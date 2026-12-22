@@ -54,6 +54,10 @@ func TestClickHouseRejectsIncompleteReadsAndAcknowledgements(t *testing.T) {
 func TestSlowClickHouseReadPropagatesCancellation(t *testing.T) {
 	started, stopped := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("max_threads") != "2" || query.Get("max_final_threads") != "2" || query.Get("max_memory_usage") != "134217728" || query.Get("max_execution_time") != "5" || query.Get("cancel_http_readonly_queries_on_client_close") != "1" {
+			t.Errorf("missing investigation query limits: %v", query)
+		}
 		close(started)
 		select {
 		case <-r.Context().Done():
