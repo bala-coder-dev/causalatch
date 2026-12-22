@@ -21,7 +21,11 @@ func execute() (result error) {
 	scenario := flag.String("scenario", "success", "success, exhausted, tool-error or commit-error")
 	inspect := flag.String("inspect", "", "read an existing run by ID")
 	protocol := flag.String("telemetry", "", "export OTLP via http or grpc")
+	listen := flag.String("listen", "", "serve the investigation API at a loopback address")
 	flag.Parse()
+	if *listen != "" {
+		return serveInvestigation(*listen, *path)
+	}
 	var deadline time.Duration
 	switch *mode {
 	case "normal":

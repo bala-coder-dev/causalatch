@@ -7,6 +7,8 @@ services:
       - clickhouse-data:/var/lib/clickhouse
       - ./deploy/001-spans.sql:/docker-entrypoint-initdb.d/001-spans.sql:ro
     networks: [storage]
+    ports:
+      - "127.0.0.1:8123:8123"
     healthcheck:
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1 FROM causalatch.spans LIMIT 1"]
       interval: 3s

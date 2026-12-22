@@ -27,12 +27,16 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 	children := map[string][]Record{}
 	requests := []Record{}
 	seeded := 0
+	hasCommit := false
 	for _, r := range runtime.Records {
 		if r.Kind == "mutation.requested" {
 			requests = append(requests, r)
 		}
 		if r.Kind == "state.seeded" && r.Version > 0 {
 			seeded = r.Version
+		}
+		if r.Kind == "mutation.committed" {
+			hasCommit = true
 		}
 		children[r.Parent] = append(children[r.Parent], r)
 	}
@@ -112,7 +116,7 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 						default:
 							graph.Issues = append(graph.Issues, Issue{"invalid_commit_version", recordNode(result.ID), ""})
 						}
-					} else if !broken && terminal == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
+					} else if !broken && !hasCommit && terminal == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
 						m.Outcome = "EXECUTED_NOT_COMMITTED"
 					}
 				}

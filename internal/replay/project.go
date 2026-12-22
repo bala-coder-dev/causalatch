@@ -8,6 +8,8 @@ import (
 )
 
 type Explanation struct {
+	Summary           string     `json:"summary"`
+	Dependencies      []Edge     `json:"dependencies"`
 	Outcome           string     `json:"outcome"`
 	Complete          bool       `json:"complete"`
 	Confidence        string     `json:"confidence"`
@@ -121,6 +123,16 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 		}
 	}
 	explanation.Mutations = verifyMutations(runtime, terminal, &graph)
+	explanation.Summary = "Runtime evidence does not establish a terminal outcome."
+	if explanation.TerminalEvidence != "" {
+		explanation.Summary = "A bbolt terminal record establishes the incident outcome."
+	}
+	explanation.Dependencies = []Edge{}
+	for _, edge := range graph.Edges {
+		if edge.Kind == "runtime_wait" || edge.Kind == "span_link" {
+			explanation.Dependencies = append(explanation.Dependencies, edge)
+		}
+	}
 	// Compare the independently observed current state with the newest commit.
 	var latest Record
 	for _, r := range runtime.Records {
@@ -129,6 +141,7 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 		}
 	}
 	if latest.ID != "" && (runtime.TicketVersion == nil || *runtime.TicketVersion != latest.Version) {
+		explanation.Complete = false
 		graph.Issues = append(graph.Issues, Issue{"current_ticket_version_mismatch", recordNode(latest.ID), ""})
 	}
 	for _, m := range explanation.Mutations {
