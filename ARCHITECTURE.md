@@ -12,7 +12,7 @@ Each simulation owns an isolated synthetic ticket. A single bbolt transaction re
 
 The deadline governs admission to the local tool. The runtime checks the monotonic clock under the bbolt writer lock. It saves the policy result and any dispatch together. Execution is a separate synthetic processing step. A third transaction checks the current version, updates it and appends the commit event. The rollback fixture aborts that transaction after both writes. A subsequent read verifies the stored version. The synthetic state consists of the version alone.
 
-The seed and commit records retain version history. Cancellation records a terminal event when storage remains available. A process crash can leave an incomplete run. Inspect its saved records with the run ID. Treat missing evidence as unknown. Recovery supports inspection only and never automatically repeats a write. Older runs may lack lifecycle and verification events.
+The seed and commit records retain version history. The runtime checks cancellation after acquiring the writer for each normal transition. When storage remains available, it records cancellation, an observed rollback, or verification of an already-committed write even after the caller disconnects. Conflicting record content aborts the transaction that tried to write it. Identical records are idempotent and legacy conflict markers still reduce replay confidence. A process crash can leave an incomplete run. Recovery supports inspection only, with no automatic repetition of a write. Older runs may lack lifecycle and verification events.
 
 The CLI uses synthetic labels and local storage. Keep database files private and outside version control. No external model or remote tool participates in these fixtures.
 
@@ -42,7 +42,7 @@ An exact catalog controls which values survive in each string metadata field. Un
 
 Opaque trace, span and run IDs have structural checks. Numeric counters and allowed labels still come from producers. A producer could encode data in permitted fields, so use trusted instrumentation. The policy applies to new ingestion. Existing volumes can contain telemetry accepted under the earlier policy. Local Compose binds ingress and ClickHouse HTTP to loopback, with a dedicated bridge between storage and the normalizer. Shared deployments require authentication and TLS.
 
-Pinned components are Collector Contrib 0.144.0, Go SDK 1.40.0, OTLP Go types 1.9.0 and ClickHouse 25.8.15.35. The normalizer uses ClickHouse's HTTP interface and the standard Go client. Runtime correlation keys use the `causalatch.*` namespace. Model/tool names and token counters use OpenTelemetry GenAI convention keys.
+Pinned components are Collector Contrib 0.144.0, Go SDK 1.47.0, OTLP Go types 1.11.0 and ClickHouse 25.8.15.35. The normalizer uses ClickHouse's HTTP interface and the standard Go client. It requests a final insert acknowledgement and rejects ClickHouse error headers and unexpected insert response bodies. Runtime correlation keys use the `causalatch.*` namespace. Model/tool names and token counters use OpenTelemetry GenAI convention keys.
 
 [OTLP](https://opentelemetry.io/docs/specs/otlp/), [Go exporters](https://opentelemetry.io/docs/languages/go/exporters/), [Collector configuration](https://opentelemetry.io/docs/collector/configuration/) and [ReplacingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree).
 
@@ -52,4 +52,6 @@ The React build and authenticated Go API share one origin. The shell adds sessio
 
 ## Performance engineering
 
-Graph assembly indexes compact offsets into contiguous node storage and sorts offsets before assembling the timeline. A parent walk uses shared visit state to detect structural cycles. These changes preserve the same node and edge identities and keep wait and link cycles visible. The public investigation size and concurrency limits remain in force. [Phase 5](PHASE5.md) documents the measured impact and the isolated load stack.
+Graph assembly indexes compact offsets into contiguous node storage and sorts offsets before assembling the timeline. It collects relationships in a single edge slice, sorts it and collapses duplicate edges. A parent walk uses shared visit state to detect structural cycles. Wait and link cycles remain visible. [Phase 5](PHASE5.md) documents the initial optimization and the isolated load stack.
+
+Each investigation request re-reads bbolt and ClickHouse as independent snapshots. The HTTP handler can reuse one prior projection and its encoded full response when those inputs are equal. Late telemetry, read failures, and new runtime records are observed before serving cached data. The run listing reads the page and total count in one bbolt transaction. The four-request admission limit and 20,000 rows per source remain in force. [Phase 6](PHASE6.md) documents the integrity rules, resource limits and measurements.

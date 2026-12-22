@@ -29,6 +29,7 @@ Use the value of `replay.id` with `-inspect` to read a saved run without dispatc
 | 3. Deterministic projection | Go projection, bbolt for authoritative state/events, ClickHouse for span queries | Replay converges after duplicate or reordered arrival. Missing evidence is visible. An unsupported ordering claim is shown as unknown. |
 | 4. Investigation workspace | React, TypeScript, interactive 2D SVG, an event timeline, and authenticated Go HTTP polling | Inspect shared dependencies, navigate from timeline to evidence, and see late telemetry on refresh. |
 | 5. Performance and reliability | Go profiles, isolated Compose load tests, benchmarks, and race checks | Measure graph and API costs, test recovery and backpressure, and validate ingestion through 100,000 spans. |
+| 6. Backend hardening | Atomic runtime evidence, bounded snapshot reuse, and HTTP evidence validation | Preserve mutation integrity during crashes and outages, and reduce repeated replay work. |
 
 ## Run the telemetry pipeline
 
@@ -152,6 +153,8 @@ The frontend tests require Node 22.22.2 or newer in the Node 22 line, Node 24.15
 ## Performance and reliability
 
 The [Phase 5 report](PHASE5.md) includes baseline profiles, replay measurements, live ingestion and API results, and reproducible commands. The isolated load stack uses separate loopback ports and a separate ClickHouse volume. Investigations return `422` above the 20,000-row source cap.
+
+The [Phase 6 report](PHASE6.md) documents the transaction and read fixes, conditional polling, per-endpoint measurements, and the limits of the two-store consistency model.
 
 ## Related work
 
