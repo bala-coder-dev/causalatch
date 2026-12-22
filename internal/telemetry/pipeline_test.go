@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"causalatch/internal/replay"
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
 	resource "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -291,7 +292,7 @@ func testRuntimeLinksInClickHouse(t *testing.T) {
 		TicketVersion int
 		Replay        struct{ ID string }
 	}
-	if err := json.Unmarshal(output, &result); err != nil || result.TicketVersion != 2 || !runIdentifier(result.Replay.ID) {
+	if err := json.Unmarshal(output, &result); err != nil || result.TicketVersion != 2 || !replay.ValidID(result.Replay.ID, 16) {
 		t.Fatalf("unexpected runtime result: version=%d err=%v", result.TicketVersion, err)
 	}
 

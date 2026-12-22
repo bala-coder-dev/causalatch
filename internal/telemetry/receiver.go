@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -123,6 +124,8 @@ func (s ClickHouse) query(ctx context.Context, sql string, body io.Reader) error
 	}
 	query := req.URL.Query()
 	query.Set("query", sql)
+	// Wait for ClickHouse to finish before accepting the HTTP success status.
+	query.Set("wait_end_of_query", "1")
 	req.URL.RawQuery = query.Encode()
 	req.SetBasicAuth(s.User, s.Password)
 	resp, err := s.Client.Do(req)
@@ -130,11 +133,19 @@ func (s ClickHouse) query(ctx context.Context, sql string, body io.Reader) error
 		return err
 	}
 	defer resp.Body.Close()
-	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-ClickHouse-Exception-Code") != "" {
 		return fmt.Errorf("ClickHouse HTTP status %d", resp.StatusCode)
 	}
-	return err
+	const maxReply = 8192
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxReply+1))
+	if err != nil {
+		return err
+	}
+	// INSERT has an empty success body. A payload here can be a late exception.
+	if n > maxReply || body != nil && n != 0 {
+		return errors.New("unexpected ClickHouse response body")
+	}
+	return ctx.Err()
 }
 
 func (s ClickHouse) Ping(ctx context.Context) error {

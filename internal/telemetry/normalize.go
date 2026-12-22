@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math"
-
 	"strings"
 
+	"causalatch/internal/replay"
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
 	trace "go.opentelemetry.io/proto/otlp/trace/v1"
@@ -47,21 +47,15 @@ type Span struct {
 const evidenceKinds = "operation.started operation.finished operation.dispatched operation.executed dependency retry.scheduled policy.evaluated state.seeded mutation.requested mutation.committed mutation.rolled_back mutation.verified incident.completed incident.failed incident.denied incident.cancelled"
 
 func permitted(value, vocabulary string) string {
-	if value == "" || strings.ContainsRune(value, ' ') {
+	if value == "" {
 		return ""
 	}
-	if strings.Contains(" "+vocabulary+" ", " "+value+" ") {
-		return value
+	for label := range strings.SplitSeq(vocabulary, " ") {
+		if value == label {
+			return value
+		}
 	}
 	return ""
-}
-
-func runIdentifier(value string) bool {
-	if len(value) != 32 || value != strings.ToLower(value) {
-		return false
-	}
-	decoded, err := hex.DecodeString(value)
-	return err == nil && validID(decoded, 16)
 }
 
 var labelCatalog = map[string]string{
@@ -102,7 +96,7 @@ func attributes(values []*common.KeyValue, location attributeLocation) map[strin
 		}
 		switch key {
 		case "causalatch.run_id":
-			if id := value.GetStringValue(); runIdentifier(id) {
+			if id := value.GetStringValue(); replay.ValidID(id, 16) {
 				out[key] = id
 			}
 		case "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "causalatch.ticket_version",

@@ -17,6 +17,18 @@ import (
 // the volume contains telemetry ingested under an older privacy policy.
 type Reader struct{ ClickHouse }
 
+type spanRow struct {
+	TraceID   string   `json:"trace_id"`
+	SpanID    string   `json:"span_id"`
+	ParentID  string   `json:"parent_span_id"`
+	RecordID  string   `json:"record_id"`
+	Operation string   `json:"operation_name"`
+	Start     uint64   `json:"start_ns"`
+	End       uint64   `json:"end_ns"`
+	Status    int32    `json:"status_code"`
+	Targets   []string `json:"targets"`
+}
+
 func (r Reader) ByRun(ctx context.Context, id string) ([]replay.Span, error) {
 	return r.read(ctx, "run_id", id)
 }
@@ -46,30 +58,24 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK || response.Header.Get("X-ClickHouse-Exception-Code") != "" {
 		return nil, fmt.Errorf("ClickHouse query status %d", response.StatusCode)
 	}
 	const maxBytes = 32 << 20
 	body := &io.LimitedReader{R: response.Body, N: maxBytes + 1}
 	dec := json.NewDecoder(body)
 	rows := make([]replay.Span, 0)
+	var row spanRow
 	for {
-		var row struct {
-			TraceID   string   `json:"trace_id"`
-			SpanID    string   `json:"span_id"`
-			ParentID  string   `json:"parent_span_id"`
-			RecordID  string   `json:"record_id"`
-			Operation string   `json:"operation_name"`
-			Start     uint64   `json:"start_ns"`
-			End       uint64   `json:"end_ns"`
-			Status    int32    `json:"status_code"`
-			Targets   []string `json:"targets"`
-		}
+		row = spanRow{}
 		err := dec.Decode(&row)
 		if body.N == 0 {
 			return nil, replay.ErrLimit
 		}
 		if errors.Is(err, io.EOF) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return rows, nil
 		}
 		if err != nil {
@@ -81,12 +87,11 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 		if !replay.ValidID(row.TraceID, 16) || !replay.ValidID(row.SpanID, 8) {
 			return nil, errors.New("invalid stored span identity")
 		}
-		parent := ""
-		if replay.ValidID(row.ParentID, 8) {
-			parent = row.ParentID
+		if row.ParentID != "" && !replay.ValidID(row.ParentID, 8) {
+			return nil, errors.New("invalid stored parent identity")
 		}
 		span := replay.Span{
-			Ref: replay.Ref{TraceID: row.TraceID, SpanID: row.SpanID}, ParentID: parent,
+			Ref: replay.Ref{TraceID: row.TraceID, SpanID: row.SpanID}, ParentID: row.ParentID,
 			RecordID:  permitted(row.RecordID, labelCatalog["causalatch.record_id"]),
 			Operation: operationName(row.Operation), StartNS: row.Start, EndNS: row.End, Status: row.Status,
 		}
