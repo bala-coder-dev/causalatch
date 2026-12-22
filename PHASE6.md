@@ -43,6 +43,8 @@ Windows amd64, Intel Core i5-12450H and Go 1.27.5. The graph and projection tabl
 
 The synthetic conditional HTTP handler benchmark copies its span input on every request and omits database and transport latency. The 10,000-span median fell from 52.84 ms and 31.55 MB to 4.26 ms and 1.29 MB after enabling exact snapshot reuse. At 1,000 spans it fell from 5.58 ms and 2.77 MB to 0.48 ms and 0.14 MB. A later profiled run showed the same allocation totals with slower wall-clock timings. Snapshot query and decoding work remains on the live path.
 
+The 128-span normalizer benchmark dropped from 402 to 314 µs per operation and from 165 to 99 kB allocated. A single 500 ms sample per version measured durable synthetic runtime execution at 26.39 and 20.88 ms, and the bbolt open-and-copy path at 0.98 and 1.02 ms. The latter two include local file I/O and the samples do not establish a runtime or bbolt speedup.
+
 The Phase 5 allocation profile attributed 52% of sampled allocation space to graph assembly including its callees, and 47% to JSON marshalling. In the first Phase 6 live profile the ClickHouse reader accounted for 76%, including per-label buffers. After label, ID and row-buffer changes, the same live test command sampled 2.22 GB of allocations versus 4.32 GB before that change. The second profiled run also had one fewer completed 10,000-span probe series due to the ClickHouse memory error. These totals locate allocation sources and do not represent a matched per-request improvement. The first live mutex profile recorded 156 ms aggregate contention for the test, mainly in the Go runtime. The handler cache has no lock around storage reads, comparison, graph construction or response encoding.
 
 ## Live Compose and API measurements
@@ -71,6 +73,8 @@ Storage deltas vary with background merges. These development measurements do no
 
 The baseline and pressured sample used the same probe code with different database states. Use the synthetic before-and-after comparison to isolate application work. The run list is the only endpoint that reduces database transactions, from two bbolt transactions to one. Conditional detail avoids rebuilding and re-encoding the snapshot while accepting the same evidence-read cost as a regular request.
 
+A second comparison ran the same API test against one fresh Compose volume, in Phase 5 then Phase 6 order. For 10,000-row conditional polling, p50/p95/p99 fell from 260.20/293.56/324.21 ms to 112.01/147.79/190.15 ms, and throughput went from 3.80 to 8.80 sequential requests per second. At 1,000 rows, the same percentiles went from 45.43/63.44/104.84 ms to 25.93/40.98/48.14 ms. Full 10,000-row detail improved at p50 from 264.46 to 140.66 ms, while the p99 sample increased from 298.69 to 488.70 ms. Both runs used one ClickHouse query per request and identical response sizes. They ran sequentially and generated independent synthetic incidents, so this comparison includes normal host, storage, and cache variation.
+
 ## Reproduce
 
 Run these commands from the repository root in PowerShell.
@@ -91,3 +95,5 @@ docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml down
 ```
 
 The live API probe measures 30 sequential requests per endpoint and size. At that sample count, p99 is the maximum observation. It uses the existing ClickHouse and bbolt adapters, with a real local HTTP listener and no browser. The full regression workflow separately builds and tests the authenticated console. The CI performance job runs with the Go race detector and the 1,000-span smoke fixture.
+
+To reproduce the fresh-volume comparison, use a disposable volume for the isolated project and run `TestPhase6LiveAPI` twice against it. First build the test with `phase6_api_test.go` copied into a checkout of the Phase 5 baseline, then run it from Phase 6. Keep the same Collector, normalizer and ClickHouse containers for both runs.
