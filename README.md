@@ -4,7 +4,7 @@ CausaLatch is a standalone incident debugger for multi-agent workflows. The show
 
 ## Run the incident demo
 
-Install Go 1.25 or newer. From the project folder:
+Install Go 1.27.5 or newer. From the project folder:
 
 ```sh
 go test ./...

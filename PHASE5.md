@@ -1,6 +1,6 @@
 # Phase 5 performance and reliability
 
-Baseline `f0d60d0752dccbf4b1514ba8f1bf45024ed7bf43` was the verified Phase 4 console. Profiles were collected on Windows amd64, Intel Core i5-12450H, Go 1.27.5. Compose runs used the pinned Collector, normalizer, and ClickHouse images from the repository. These are development measurements, with no performance thresholds.
+Baseline `f0d60d0752dccbf4b1514ba8f1bf45024ed7bf43` was the verified Phase 4 console. Profiles were collected on Windows amd64, Intel Core i5-12450H, Go 1.27.5. The timing tables record the performance milestone before the dependency update, with the Collector and ClickHouse pinned by Compose. These are development measurements, with no performance thresholds.
 
 ## Audit and measured optimization
 
@@ -50,6 +50,8 @@ Five Docker samples recorded peaks of 810 MB and 384% CPU for ClickHouse, 8.36 M
 The tests cover duplicate and delayed telemetry, reverse submission, missing parent links, deterministic replay, and missing commit evidence remaining unknown. The restart test stops only the isolated ClickHouse service. During the outage the API marks telemetry unavailable and preserves the authoritative verified commit. It returns byte-identical replay once storage recovers. The bbolt lock test checks bounded failure and reads after the writer closes. API and normalizer tests fill all four slots, verify overload responses, cancel active requests, and prove that slots become usable again.
 
 The full browser regression suite still exercises the authenticated 2D SVG console and HTTP polling. Phase 4's final local browser run reported 263/458 ms graph-ready and 80/94 ms timeline switches for 1,000/10,000 synthetic spans. The final Phase 4 Linux CI run reported 114/183 ms graph-ready and 45/49 ms timeline switches for the same payloads. PHASE4.md records an earlier local sample. The Phase 5 local regression measured 300/380 ms graph-ready, 62/91 ms timeline switches, and 3.46/8.21 MB of JavaScript heap after collection at those sizes. These are separate browser environments and runs. Browser fixtures exclude database and network latency, so use the measured live HTTP table for backend latency. [Final Phase 4 CI evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51009694271)
+
+The dependency audit upgraded Go to 1.27.5, OpenTelemetry to 1.47.0, gRPC to 1.83.2, and Go networking modules to the patched versions selected in `go.mod`. After the update, `govulncheck` reported no vulnerabilities for the scanned Go packages and `npm audit` reported zero for the console dependencies. These checks cover the Go and npm dependency sets. [Go vulnerability database](https://pkg.go.dev/vuln/)
 
 ## Reproduce
 
