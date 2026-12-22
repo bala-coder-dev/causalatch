@@ -84,8 +84,7 @@ func (e Engine) load(ctx context.Context, id string) (evidenceSnapshot, error) {
 	if len(runtime.Records) > MaxEvidence || len(spans) > MaxEvidence {
 		return evidenceSnapshot{}, ErrLimit
 	}
-	const maxDependencies = 4 * MaxEvidence
-	remaining := maxDependencies
+	remaining := MaxDependencies
 	for _, record := range runtime.Records {
 		remaining -= len(record.WaitFor)
 		if remaining < 0 {

@@ -7,6 +7,7 @@ import (
 )
 
 const MaxEvidence = 20000
+const MaxDependencies = 4 * MaxEvidence
 
 var (
 	ErrNotFound    = errors.New("incident not found")

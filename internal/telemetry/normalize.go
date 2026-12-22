@@ -52,7 +52,7 @@ func permitted(value, vocabulary string) string {
 	}
 	for label := range strings.SplitSeq(vocabulary, " ") {
 		if value == label {
-			return value
+			return label
 		}
 	}
 	return ""

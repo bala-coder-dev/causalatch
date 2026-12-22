@@ -1,14 +1,14 @@
 package telemetry
 
 import (
+	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"causalatch/internal/replay"
 )
@@ -16,18 +16,6 @@ import (
 // Reader projects only investigation fields from ClickHouse, including when
 // the volume contains telemetry ingested under an older privacy policy.
 type Reader struct{ ClickHouse }
-
-type spanRow struct {
-	TraceID   string   `json:"trace_id"`
-	SpanID    string   `json:"span_id"`
-	ParentID  string   `json:"parent_span_id"`
-	RecordID  string   `json:"record_id"`
-	Operation string   `json:"operation_name"`
-	Start     uint64   `json:"start_ns"`
-	End       uint64   `json:"end_ns"`
-	Status    int32    `json:"status_code"`
-	Targets   []string `json:"targets"`
-}
 
 func (r Reader) ByRun(ctx context.Context, id string) ([]replay.Span, error) {
 	return r.read(ctx, "run_id", id)
@@ -46,11 +34,11 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 	}
 	query := req.URL.Query()
 	query.Set("query", "SELECT trace_id,span_id,parent_span_id,record_id,operation_name,start_ns,end_ns,status_code, "+
-		"arrayMap(link -> concat(link.trace_id, ':', link.span_id), links) AS targets "+
+		"arrayStringConcat(arrayMap(link -> if(length(link.trace_id)=32 AND length(link.span_id)=16,"+
+		"concat(link.trace_id,link.span_id),'!'),links)) AS targets "+
 		"FROM causalatch.spans FINAL WHERE "+column+" = {id:String} ORDER BY trace_id,span_id LIMIT "+
-		strconv.Itoa(replay.MaxEvidence+1)+" FORMAT JSONEachRow")
+		strconv.Itoa(replay.MaxEvidence+1)+" FORMAT TabSeparated")
 	query.Set("param_id", id)
-	query.Set("output_format_json_quote_64bit_integers", "0")
 	// FINAL and a large store can use many workers even for a small result.
 	// Leave headroom for concurrent investigations and background merges.
 	query.Set("max_threads", "2")
@@ -71,45 +59,99 @@ func (r Reader) read(ctx context.Context, column, id string) ([]replay.Span, err
 	}
 	const maxBytes = 32 << 20
 	body := &io.LimitedReader{R: response.Body, N: maxBytes + 1}
-	dec := json.NewDecoder(body)
+	dec := bufio.NewScanner(body)
+	dec.Buffer(nil, maxBytes+1)
+	dec.Split(terminatedRow)
 	rows := make([]replay.Span, 0)
-	var row spanRow
-	for {
-		row = spanRow{}
-		err := dec.Decode(&row)
-		if body.N == 0 {
+	remainingLinks := replay.MaxDependencies
+	var previousTrace string
+	for dec.Scan() {
+		if body.N == 0 || len(rows) >= replay.MaxEvidence {
 			return nil, replay.ErrLimit
 		}
-		if errors.Is(err, io.EOF) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return rows, nil
-		}
+		span, err := decodeProjectedRow(dec.Bytes(), previousTrace, remainingLinks)
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) >= replay.MaxEvidence {
-			return nil, replay.ErrLimit
-		}
-		if !replay.ValidID(row.TraceID, 16) || !replay.ValidID(row.SpanID, 8) {
-			return nil, errors.New("invalid stored span identity")
-		}
-		if row.ParentID != "" && !replay.ValidID(row.ParentID, 8) {
-			return nil, errors.New("invalid stored parent identity")
-		}
-		span := replay.Span{
-			Ref: replay.Ref{TraceID: row.TraceID, SpanID: row.SpanID}, ParentID: row.ParentID,
-			RecordID:  permitted(row.RecordID, labelCatalog["causalatch.record_id"]),
-			Operation: operationName(row.Operation), StartNS: row.Start, EndNS: row.End, Status: row.Status,
-		}
-		for _, target := range row.Targets {
-			traceID, spanID, _ := strings.Cut(target, ":")
-			if !replay.ValidID(traceID, 16) || !replay.ValidID(spanID, 8) {
-				return nil, errors.New("invalid stored link identity")
-			}
-			span.Links = append(span.Links, replay.Ref{TraceID: traceID, SpanID: spanID})
-		}
+		remainingLinks -= len(span.Links)
+		previousTrace = span.TraceID
 		rows = append(rows, span)
 	}
+	if body.N == 0 || errors.Is(dec.Err(), bufio.ErrTooLong) {
+		return nil, replay.ErrLimit
+	}
+	if err := dec.Err(); err != nil {
+		return nil, err
+	}
+	if response.Trailer.Get("X-ClickHouse-Exception-Code") != "" {
+		return nil, errors.New("ClickHouse stream ended with an exception")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ClickHouse emits LF after each row and escapes in-field tab, LF and backslash.
+func terminatedRow(data []byte, atEOF bool) (int, []byte, error) {
+	if end := bytes.IndexByte(data, '\n'); end >= 0 {
+		return end + 1, data[:end], nil
+	}
+	if atEOF && len(data) != 0 {
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	return 0, nil, nil
+}
+
+func decodeProjectedRow(line []byte, previousTrace string, remainingLinks int) (replay.Span, error) {
+	var fields [8][]byte
+	for i := range fields {
+		end := bytes.IndexByte(line, '\t')
+		if end < 0 {
+			return replay.Span{}, errors.New("incomplete ClickHouse projection row")
+		}
+		fields[i], line = line[:end], line[end+1:]
+	}
+	if bytes.IndexByte(line, '\t') >= 0 || !replay.ValidID(string(fields[0]), 16) || !replay.ValidID(string(fields[1]), 8) ||
+		(len(fields[2]) != 0 && !replay.ValidID(string(fields[2]), 8)) {
+		return replay.Span{}, errors.New("invalid stored span identity or row shape")
+	}
+	start, startErr := strconv.ParseUint(string(fields[5]), 10, 64)
+	end, endErr := strconv.ParseUint(string(fields[6]), 10, 64)
+	status, statusErr := strconv.ParseInt(string(fields[7]), 10, 32)
+	if startErr != nil || endErr != nil || statusErr != nil {
+		return replay.Span{}, errors.New("invalid stored span number")
+	}
+	// Escaped strings cannot match the label allowlists, whose tokens contain
+	// no escapable characters. Raw evidence labels never reach the response.
+	traceID := previousTrace
+	if traceID != string(fields[0]) {
+		traceID = string(fields[0])
+	}
+	ids := string(fields[1]) + string(fields[2])
+	span := replay.Span{
+		Ref: replay.Ref{TraceID: traceID, SpanID: ids[:16]}, ParentID: ids[16:],
+		RecordID: permitted(string(fields[3]), labelCatalog["causalatch.record_id"]), Operation: operationName(string(fields[4])),
+		StartNS: start, EndNS: end, Status: int32(status),
+	}
+	const linkWidth = 32 + 16
+	if len(line)%linkWidth != 0 {
+		return replay.Span{}, errors.New("invalid stored link width")
+	}
+	if len(line)/linkWidth > remainingLinks {
+		return replay.Span{}, replay.ErrLimit
+	}
+	if len(line) != 0 {
+		span.Links = make([]replay.Ref, 0, len(line)/linkWidth)
+		targets := string(line)
+		for len(targets) != 0 {
+			traceID, spanID := targets[:32], targets[32:linkWidth]
+			if !replay.ValidID(traceID, 16) || !replay.ValidID(spanID, 8) {
+				return replay.Span{}, errors.New("invalid stored link identity")
+			}
+			span.Links = append(span.Links, replay.Ref{TraceID: traceID, SpanID: spanID})
+			targets = targets[linkWidth:]
+		}
+	}
+	return span, nil
 }
