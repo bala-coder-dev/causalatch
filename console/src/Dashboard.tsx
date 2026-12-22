@@ -80,7 +80,7 @@ export function Dashboard({ navigate }: { navigate: (path: string) => void }) {
           <option value="recent">Newest on page</option><option value="id">Run ID</option></select>
       </div>
       {!data && !error && <p className="empty" role="status">Loading incident runs…</p>}
-      {data && <div className="table-scroll"><table><thead><tr><th>Run / Summary</th><th>Outcome</th><th>Start / End (UTC)</th><th>Duration</th><th>Spans / Events</th><th>Verification</th><th><span className="sr-only">Open</span></th></tr></thead>
+      {data && <div className="table-scroll"><table><thead><tr><th>Run / Summary</th><th>Outcome</th><th>Start / End (UTC)</th><th>Duration</th><th>Spans / Events</th><th>Verification</th><th aria-label="Open"/></tr></thead>
         <tbody>{visible.map(row => <tr key={row.runId}>
           <td><a href={`/incidents/${row.runId}`} onClick={e=>{ if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {e.preventDefault();navigate(e.currentTarget.pathname)} }} className="mono run-id">{row.runId}</a>
             <small>{row.summary}</small></td>

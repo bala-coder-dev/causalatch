@@ -25,7 +25,7 @@ export function Timeline({ nodes, selected, select, inspect }: {
       <label className="subtle"><input type="checkbox" checked={failed} onChange={e=>{setFailed(e.target.checked);setPage(0)}}/> Failures only</label>
     </div>
     {!visible.length?<p className="empty">No matching timeline events.</p>:
-    <div className="table-scroll"><table><thead><tr><th>Event / ID</th><th>Event time (UTC)</th><th>Duration</th><th>Source</th><th>Sequence</th><th><span className="sr-only">Evidence</span></th></tr></thead>
+    <div className="table-scroll"><table><thead><tr><th>Event / ID</th><th>Event time (UTC)</th><th>Duration</th><th>Source</th><th>Sequence</th><th aria-label="Evidence"/></tr></thead>
       <tbody>{visible.map(n=><tr key={n.id} className={n.id===selected?'selected-row':''}>
         <td><button className={`text-button ${n.failed?'bad':''}`} aria-pressed={n.id===selected} onClick={()=>select(n.id)}>{label(n.kind)}</button><small className="mono identifier">{n.id}</small></td>
         <td className="time-cell">{stamp(n.startNs)}</td><td>{duration(n.startNs,n.endNs)}</td>

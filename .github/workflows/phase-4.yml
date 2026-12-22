@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   console:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 22
     steps:
       - uses: actions/checkout@v6
@@ -37,6 +37,7 @@ jobs:
           npm run build
           npx playwright install --with-deps chromium
       - name: Configure disposable demo
+        id: configure
         run: |
           password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
@@ -60,8 +61,8 @@ jobs:
         working-directory: console
         run: npm run test:e2e
       - name: Service diagnostics
-        if: failure()
+        if: failure() && steps.configure.outcome == 'success'
         run: docker compose -f compose.yaml -f compose.console.yaml logs --no-color --tail 50
       - name: Stop disposable stack
-        if: always()
+        if: always() && steps.configure.outcome == 'success'
         run: docker compose -f compose.yaml -f compose.console.yaml down --volumes

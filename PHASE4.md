@@ -42,9 +42,9 @@ Measured in headless Chrome on Windows at 1440 × 960. Playwright supplied synth
 
 | Spans | Graph ready | Timeline switch | JavaScript heap | JSON bytes |
 | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 336 ms | 76 ms | 3,455,048 bytes | 458,044 |
-| 10,000 | 399 ms | 101 ms | 8,205,884 bytes | 4,580,044 |
+| 1,000 | 291 ms | 64 ms | 3,454,556 bytes | 458,044 |
+| 10,000 | 443 ms | 80 ms | 8,205,356 bytes | 4,580,044 |
 
-The graph assertion counts 120 interactive nodes and the timeline assertion counts 50 visible data rows at both sizes. Live browser scenarios separately use actual Compose services and seeded bbolt records.
+The graph assertion counts 120 interactive nodes and the timeline assertion counts 50 visible data rows at both sizes. Live browser scenarios separately use actual Compose services and seeded bbolt records. The narrow-viewport regression test verifies that the dashboard, graph and timeline stay within 390 pixels while wide tables scroll within their panels.
 
 The session boundary and frontend build follow the [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) and [Vite guide](https://vite.dev/guide/).
