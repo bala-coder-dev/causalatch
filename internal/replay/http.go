@@ -95,8 +95,16 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request, cache *snap
 	}
 	previous := cache.Load()
 	cached := previous.matches(id, evidence)
+	if cached && view == "" && (previous.body != nil || matchesValidator(request.Header.Values("If-None-Match"), previous.etag)) {
+		if err := ctx.Err(); err != nil {
+			failed(w, err)
+			return
+		}
+		previous.reply(w, request)
+		return
+	}
 	var result Investigation
-	if cached {
+	if cached && previous.body != nil {
 		result = previous.view
 	} else {
 		result = evidence.project(id)
@@ -124,20 +132,16 @@ func (e Engine) detail(w http.ResponseWriter, request *http.Request, cache *snap
 	case "explanation":
 		reply(w, 200, result.Explanation)
 	default:
-		entry := previous
-		if !cached {
-			entry, err = encodeSnapshot(id, evidence, result)
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err != nil {
-				failed(w, err)
-				return
-			}
-			// Keep one small entry. A degraded view remains independently observable.
-			if len(entry.body) <= maxCachedBody && evidence.telemetry != "unavailable" {
-				cache.CompareAndSwap(previous, entry)
-			}
+		entry, err := encodeSnapshot(id, evidence, result)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			failed(w, err)
+			return
+		}
+		if !cached && evidence.telemetry != "unavailable" {
+			cache.CompareAndSwap(previous, entry.forCache())
 		}
 		entry.reply(w, request)
 	}

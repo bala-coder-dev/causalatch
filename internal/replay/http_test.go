@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -102,6 +103,45 @@ func TestSnapshotCacheObservesChangesInBothStores(t *testing.T) {
 	view := get("/timeline", "")
 	if view.Code != 200 || !strings.Contains(view.Body.String(), `"endNs":"4"`) {
 		t.Fatal("same-count replacement hidden from a named view", view.Code)
+	}
+}
+
+func TestLargeSnapshotCachesOnlyValidatorAndFreshlyMatchedEvidence(t *testing.T) {
+	reader := &changingEvidence{spans: make([]Span, MaxEvidence)}
+	for i := range reader.spans {
+		reader.spans[i] = Span{Ref: Ref{sampleRun, fmt.Sprintf("%016x", i+1)}, StartNS: uint64(i + 1), EndNS: uint64(i + 2)}
+		if i > 0 {
+			reader.spans[i].ParentID = reader.spans[i-1].SpanID
+			if i%8 == 0 {
+				reader.spans[i].Links = []Ref{reader.spans[0].Ref}
+			}
+		}
+	}
+	engine := Engine{Runtime: reader, Telemetry: reader}
+	cache := new(snapshotCache)
+	get := func(tag string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/incidents/"+sampleRun, nil)
+		request.SetPathValue("runID", sampleRun)
+		request.Header.Set("If-None-Match", tag)
+		result := httptest.NewRecorder()
+		engine.detail(result, request, cache)
+		return result
+	}
+	first := get("")
+	tag := first.Header().Get("ETag")
+	entry := cache.Load()
+	if first.Code != 200 || first.Body.Len() <= maxCachedBody || entry == nil || entry.etag != tag || entry.body != nil || entry.view.Graph.Nodes != nil {
+		t.Fatalf("expected validator-only entry for %d bytes, got status %d", first.Body.Len(), first.Code)
+	}
+	if hit := get("W/" + tag); hit.Code != 304 || hit.Body.Len() != 0 {
+		t.Fatalf("unchanged snapshot returned %d with %d bytes", hit.Code, hit.Body.Len())
+	}
+	if full := get(""); full.Code != 200 || full.Body.Len() != first.Body.Len() || full.Header().Get("ETag") != tag {
+		t.Fatal("validator-only entry was used to answer an unconditional request")
+	}
+	reader.spans[len(reader.spans)-1].EndNS++
+	if changed := get(tag); changed.Code != 200 || changed.Header().Get("ETag") == tag {
+		t.Fatal("same-count change hidden from a conditional request")
 	}
 }
 func (r runtimeFixture) Incident(context.Context, string) (RuntimeEvidence, error) {

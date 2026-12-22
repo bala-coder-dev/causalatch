@@ -34,6 +34,14 @@ func encodeSnapshot(id string, evidence evidenceSnapshot, view Investigation) (*
 	return &cachedSnapshot{id: id, evidence: evidence, view: view, body: body, etag: fmt.Sprintf("\"%x\"", sha256.Sum256(body))}, nil
 }
 
+func (c *cachedSnapshot) forCache() *cachedSnapshot {
+	if len(c.body) <= maxCachedBody {
+		return c
+	}
+	// Keep only the bounded source evidence and validator for a large snapshot.
+	return &cachedSnapshot{id: c.id, evidence: c.evidence, etag: c.etag}
+}
+
 func (c *cachedSnapshot) reply(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", c.etag)
 	w.Header().Set("Cache-Control", "no-store")
