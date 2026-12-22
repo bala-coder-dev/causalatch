@@ -122,6 +122,7 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 			explanation.DeadlineDecisions = append(explanation.DeadlineDecisions, Stage{Name: "authorization", Evidence: node.ID, Decision: d, ElapsedMS: r.ElapsedMS, DeadlineMS: r.DeadlineMS})
 		}
 	}
+	previousEdges := len(graph.Edges)
 	explanation.Mutations = verifyMutations(runtime, terminal, &graph)
 	explanation.Summary = "Runtime evidence does not establish a terminal outcome."
 	if explanation.TerminalEvidence != "" {
@@ -150,7 +151,9 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 			graph.Issues = append(graph.Issues, Issue{"incomplete_mutation_evidence", m.Request, ""})
 		}
 	}
-	slices.SortFunc(graph.Edges, func(a, b Edge) int { return cmp.Compare(a.ID, b.ID) })
+	if len(graph.Edges) > previousEdges {
+		slices.SortFunc(graph.Edges, func(a, b Edge) int { return cmp.Compare(a.ID, b.ID) })
+	}
 	slices.SortFunc(graph.Issues, func(a, b Issue) int {
 		return cmp.Or(cmp.Compare(a.Code, b.Code), cmp.Compare(a.Node, b.Node), cmp.Compare(a.Related, b.Related))
 	})

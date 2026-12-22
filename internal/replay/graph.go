@@ -60,24 +60,30 @@ func recordTime(ms int64) uint64 {
 
 func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	graph := Graph{Nodes: []Node{}, Edges: []Edge{}, Issues: []Issue{}}
-	nodes := make(map[string]timedNode, len(runtime.Records)+len(spans))
+	capacity := len(runtime.Records) + len(spans)
+	nodes := make(map[string]int, capacity)
+	list := make([]timedNode, 0, capacity)
+	addNode := func(n timedNode) {
+		nodes[n.ID] = len(list)
+		list = append(list, n)
+	}
 	records := make(map[string]Record, len(runtime.Records))
 	for _, r := range runtime.Records {
 		id := recordNode(r.ID)
 		t := recordTime(r.AtMS)
 		records[r.ID] = r
-		nodes[id] = point(Node{ID: id, Kind: r.Kind, Source: "bbolt", Sequence: r.Sequence, Failed: r.Failed}, t, t)
+		addNode(point(Node{ID: id, Kind: r.Kind, Source: "bbolt", Sequence: r.Sequence, Failed: r.Failed}, t, t))
 		if t == 0 {
 			graph.Issues = append(graph.Issues, Issue{"invalid_runtime_timestamp", id, ""})
 		}
 	}
-	accepted := make(map[string]Span, len(spans))
-	for _, s := range spans {
+	accepted := make(map[string]int, len(spans))
+	for i, s := range spans {
 		id := spanNode(s.Ref)
 		// Conflicting repeated identities are reduced to a canonical payload.
 		// ClickHouse normally resolves duplicate immutable spans before this step.
 		if previous, ok := accepted[id]; ok {
-			a, _ := json.Marshal(previous)
+			a, _ := json.Marshal(spans[previous])
 			b, _ := json.Marshal(s)
 			if string(a) == string(b) {
 				continue
@@ -87,15 +93,16 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 				continue
 			}
 		}
-		accepted[id] = s
+		accepted[id] = i
 	}
-	for id, s := range accepted {
-		nodes[id] = point(Node{ID: id, Kind: s.Operation, Source: "otel", Failed: s.Status == 2}, s.StartNS, s.EndNS)
+	for id, i := range accepted {
+		s := spans[i]
+		addNode(point(Node{ID: id, Kind: s.Operation, Source: "otel", Failed: s.Status == 2}, s.StartNS, s.EndNS))
 		if s.StartNS == 0 || s.EndNS < s.StartNS {
 			graph.Issues = append(graph.Issues, Issue{"invalid_span_timestamp", id, ""})
 		}
 	}
-	edges := map[string]Edge{}
+	edges := make(map[string]Edge, len(list))
 	connect := func(from, to, kind, source string) {
 		if _, ok := nodes[from]; !ok {
 			graph.Issues = append(graph.Issues, Issue{"missing_" + kind, to, from})
@@ -108,7 +115,7 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 		id := kind + "|" + from + "|" + to
 		edges[id] = Edge{id, from, to, kind, source}
 	}
-	parents := make(map[string]string)
+	parents := make(map[string]string, len(list))
 	matched := map[string]bool{}
 	for _, r := range records {
 		id := recordNode(r.ID)
@@ -116,7 +123,7 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			parent := recordNode(r.Parent)
 			parents[id] = parent
 			connect(parent, id, "runtime_parent", "bbolt")
-			if n, ok := nodes[parent]; ok && (n.at > nodes[id].at || (n.Sequence > 0 && r.Sequence > 0 && n.Sequence >= r.Sequence)) {
+			if i, ok := nodes[parent]; ok && (list[i].at > list[nodes[id]].at || (list[i].Sequence > 0 && r.Sequence > 0 && list[i].Sequence >= r.Sequence)) {
 				graph.Issues = append(graph.Issues, Issue{"runtime_parent_order", id, parent})
 			}
 		}
@@ -124,12 +131,13 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			connect(id, recordNode(dep), "runtime_wait", "bbolt")
 		}
 	}
-	for id, s := range accepted {
+	for id, i := range accepted {
+		s := spans[i]
 		if s.ParentID != "" {
 			parent := spanNode(Ref{s.TraceID, s.ParentID})
 			parents[id] = parent
 			connect(parent, id, "span_parent", "otel")
-			if n, ok := nodes[parent]; ok && n.at > s.StartNS {
+			if j, ok := nodes[parent]; ok && list[j].at > s.StartNS {
 				graph.Issues = append(graph.Issues, Issue{"span_parent_start_order", id, parent})
 			}
 		}
@@ -157,22 +165,26 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	for _, id := range parentCycles(parents) {
 		parent := parents[id]
 		kind := "runtime_parent"
-		if nodes[id].Source == "otel" {
+		if list[nodes[id]].Source == "otel" {
 			kind = "span_parent"
 		}
 		delete(edges, kind+"|"+parent+"|"+id)
 		graph.Issues = append(graph.Issues, Issue{"invalid_parent_cycle", id, parent})
 	}
-	list := make([]timedNode, 0, len(nodes))
-	for _, node := range nodes {
-		list = append(list, node)
+	// Sort indexes so chronological ordering moves integers instead of full nodes.
+	order := make([]int, len(list))
+	for i := range order {
+		order[i] = i
 	}
-	slices.SortFunc(list, func(a, b timedNode) int {
+	slices.SortFunc(order, func(i, j int) int {
+		a, b := &list[i], &list[j]
 		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Sequence, b.Sequence), cmp.Compare(a.ID, b.ID))
 	})
-	for _, n := range list {
-		graph.Nodes = append(graph.Nodes, n.Node)
+	graph.Nodes = make([]Node, 0, len(order))
+	for _, i := range order {
+		graph.Nodes = append(graph.Nodes, list[i].Node)
 	}
+	graph.Edges = make([]Edge, 0, len(edges))
 	for _, edge := range edges {
 		graph.Edges = append(graph.Edges, edge)
 	}
@@ -187,24 +199,27 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 // Only parent edges have an acyclic structure. Wait and link edges can retain
 // cycles as recorded, including cycles through records whose parentage is valid.
 func parentCycles(parents map[string]string) []string {
-	seen := map[string]bool{}
+	const (
+		visiting = 1
+		visited  = 2
+	)
+	state := make(map[string]uint8, len(parents))
 	var cycles []string
 	for start := range parents {
-		if seen[start] {
-			continue
+		id := start
+		for id != "" && state[id] == 0 {
+			state[id] = visiting
+			id = parents[id]
 		}
-		path := []string{}
-		active := map[string]int{}
-		for id := start; id != "" && !seen[id]; id = parents[id] {
-			if i, ok := active[id]; ok {
-				cycles = append(cycles, path[i:]...)
-				break
+		if id != "" && state[id] == visiting {
+			cycles = append(cycles, id)
+			for next := parents[id]; next != id; next = parents[next] {
+				cycles = append(cycles, next)
 			}
-			active[id] = len(path)
-			path = append(path, id)
 		}
-		for _, id := range path {
-			seen[id] = true
+		// After each walk all temporary visiting marks are cleared.
+		for id = start; id != "" && state[id] == visiting; id = parents[id] {
+			state[id] = visited
 		}
 	}
 	return cycles
