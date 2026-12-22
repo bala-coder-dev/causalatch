@@ -9,7 +9,6 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
-	"go.opentelemetry.io/otel/codes"
 )
 
 const ticketReference = "ticket-083"
@@ -240,21 +239,17 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	if err != nil {
 		return err
 	}
-	_, verification := startRuntimeSpan(ctx, run, "database.verify")
-	version, err := ticketVersion(db, run)
-	if err != nil || version != committed.Version {
-		verification.SetStatus(codes.Error, "")
-	}
-	verification.End()
-	if err != nil {
-		return err
-	}
-	if version != committed.Version {
-		return errors.New("ticket verification failed")
-	}
-	verified := makeRecord("verified", "mutation.verified", "Ticket version confirmed", "database")
-	verified.Parent, verified.Resource, verified.Operation, verified.Version = committed.ID, ticketReference, requested.Operation, version
-	if err := save(context.WithoutCancel(ctx), verified); err != nil {
+	// Verify after the commit in a separate transaction, with the state read
+	// and the verification record protected by the same writer lock.
+	if err := traceUpdate(ctx, db, run, "database.verify", func(tx *bolt.Tx) error {
+		value := tx.Bucket(ticketsBucket).Get([]byte(run))
+		if len(value) != 1 || int(value[0]) != committed.Version {
+			return errors.New("ticket verification failed")
+		}
+		verified := makeRecord("verified", "mutation.verified", "Ticket version confirmed", "database")
+		verified.Parent, verified.Resource, verified.Operation, verified.Version = committed.ID, ticketReference, requested.Operation, int(value[0])
+		return putRecord(tx, verified)
+	}); err != nil {
 		return err
 	}
 	outcome = "completed"

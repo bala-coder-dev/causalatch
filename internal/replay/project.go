@@ -162,6 +162,9 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 		}
 	}
 	previousEdges := len(graph.Edges)
+	// Multiple authoritative terminal claims are contradictory. Absence alone
+	// can be the result of a crash after an independently verified write.
+	runtime.Conflict = runtime.Conflict || len(terminals) > 1
 	explanation.Mutations = verifyMutations(runtime, terminal, &graph)
 	explanation.Summary = "Runtime evidence does not establish a terminal outcome."
 	if explanation.TerminalEvidence != "" {
@@ -192,7 +195,8 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 	}
 	for _, issue := range graph.Issues {
 		switch issue.Code {
-		case "missing_runtime_parent", "missing_runtime_wait", "missing_span_parent", "invalid_parent_cycle", "conflicting_span_identity":
+		case "missing_runtime_parent", "missing_runtime_wait", "missing_span_parent", "invalid_parent_cycle", "conflicting_span_identity",
+			"conflicting_seed_versions", "conflicting_mutation_records":
 			explanation.Complete = false
 		}
 	}
