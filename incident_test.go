@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -63,5 +64,108 @@ func TestDeadlineAndTicketEvidence(t *testing.T) {
 				t.Fatalf("decision=%q dispatches=%d commits=%d", decision, dispatches, commits)
 			}
 		})
+	}
+}
+
+func instantClock() incidentClock {
+	now := time.Unix(0, 0)
+	return incidentClock{now: func() time.Time { return now }, wait: func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }}
+}
+
+func TestScenarioEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stages  string
+		version int
+	}{
+		{"success", "mutation.requested operation.dispatched operation.executed mutation.committed mutation.verified incident.completed ", 2},
+		{"exhausted", "incident.failed ", 1},
+		{"tool-error", "mutation.requested operation.dispatched operation.executed incident.failed ", 1},
+		{"commit-error", "mutation.requested operation.dispatched operation.executed mutation.rolled_back incident.failed ", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.db")
+			db, err := openStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := simulate(t.Context(), db, "id", time.Minute, instantClock(), tc.name); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = openStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			replay, err := snapshot(db, "id")
+			if err != nil || len(replay.Warnings) > 0 {
+				t.Fatal(err, replay.Warnings)
+			}
+			var stages string
+			retries := 0
+			for _, row := range replay.Records {
+				switch row.Kind {
+				case "retry.scheduled":
+					retries++
+				case "operation.executed":
+					if row.Failed != (tc.name == "tool-error") {
+						t.Fatal("unexpected tool result")
+					}
+					fallthrough
+				case "mutation.requested", "operation.dispatched", "mutation.committed", "mutation.verified", "mutation.rolled_back", "incident.completed", "incident.failed":
+					stages += row.Kind + " "
+				}
+			}
+			version, err := ticketVersion(db, "id")
+			if err != nil || version != tc.version || stages != tc.stages || retries != 1 {
+				t.Fatal(stages, version, retries, err)
+			}
+		})
+	}
+}
+
+func TestConcurrentDelivery(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- runIncident(t.Context(), db, "same", time.Minute, instantClock()) }()
+	}
+	successes := 0
+	for range cap(results) {
+		if <-results == nil {
+			successes++
+		}
+	}
+	version, err := ticketVersion(db, "same")
+	if successes != 1 || err != nil || version != 2 {
+		t.Fatal(successes, version, err)
+	}
+}
+
+func TestInterruptedRun(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	clock := instantClock()
+	clock.wait = func(context.Context, time.Duration) error { return context.Canceled }
+	if !errors.Is(runIncident(t.Context(), db, "partial", time.Minute, clock), context.Canceled) {
+		t.Fatal("lost cancellation")
+	}
+	replay, err := snapshot(db, "partial")
+	if err != nil || replay.Records[len(replay.Records)-1].Kind != "incident.cancelled" {
+		t.Fatal(err, replay)
+	}
+	version, err := ticketVersion(db, "partial")
+	if err != nil || version != 1 {
+		t.Fatal(err, version)
 	}
 }

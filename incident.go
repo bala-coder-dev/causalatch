@@ -42,6 +42,21 @@ func newRunID() (string, error) {
 }
 
 func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Duration, clock incidentClock) error {
+	return simulate(ctx, db, run, deadline, clock, "success")
+}
+
+func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Duration, clock incidentClock, scenario string) (err error) {
+	if run == "" || deadline <= 0 {
+		return errors.New("invalid run or deadline")
+	}
+	switch scenario {
+	case "success", "exhausted", "tool-error", "commit-error":
+	default:
+		return errors.New("invalid scenario")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	start := clock.now()
 	sequence := 0
 	makeRecord := func(id, kind, label, layer string) Record {
@@ -63,10 +78,15 @@ func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Dur
 	root := makeRecord("incident", "operation.started", "Triage ticket", "entry")
 	if err := db.Update(func(tx *bolt.Tx) error {
 		tickets := tx.Bucket(ticketsBucket)
-		if tickets.Get([]byte(run)) != nil {
+		if tickets.Get([]byte(run)) != nil || tx.Bucket(recordsBucket).Bucket([]byte(run)) != nil {
 			return errors.New("run already exists")
 		}
 		if err := tickets.Put([]byte(run), []byte{initialVersion}); err != nil {
+			return err
+		}
+		seed := makeRecord("seed", "state.seeded", "Ticket created", "database")
+		seed.Resource, seed.Version, seed.Parent = ticketReference, initialVersion, root.ID
+		if err := putRecord(tx, seed); err != nil {
 			return err
 		}
 		return putRecord(tx, root)
@@ -74,6 +94,17 @@ func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Dur
 		return err
 	}
 
+	// Leave partial evidence inspectable even when the caller cancels.
+	outcome := "failed"
+	defer func() {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			outcome = "cancelled"
+		}
+		terminal := makeRecord("terminal", "incident."+outcome, "Incident "+outcome, "entry")
+		terminal.Parent = root.ID
+		terminal.Failed = outcome == "failed" || outcome == "cancelled"
+		err = errors.Join(err, save(terminal))
+	}()
 	service := makeRecord("shared-mcp", "dependency", "Ticket lookup service", "tool")
 	triage := makeRecord("triage", "operation.started", "Triage agent", "agent")
 	routing := makeRecord("routing", "operation.started", "Routing agent", "agent")
@@ -118,6 +149,10 @@ func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Dur
 	}
 	done := makeRecord("lookup-finished", "operation.finished", "Lookup completed", "tool")
 	done.Operation, done.Parent = attempt.Operation, attempt.ID
+	if scenario == "exhausted" {
+		done.Failed, done.Label = true, "Lookup retry exhausted"
+		return save(done)
+	}
 	join := makeRecord("join", "operation.finished", "Agent results joined", "agent")
 	join.Parent, join.WaitFor = root.ID, []string{done.ID, routeDone.ID}
 	requested := makeRecord("write-request", "mutation.requested", "Update ticket assignment", "tool")
@@ -126,40 +161,95 @@ func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Dur
 		return err
 	}
 
-	// Check elapsed monotonic time at the mutation boundary, independently of trace delivery.
+	// The fixture records dispatch locally. Acquiring the writer
+	// can take time, so evaluate the policy under the same lock as dispatch.
 	decision := makeRecord("write-decision", "policy.evaluated", "Ticket write deadline", "tool")
-	elapsed := clock.now().Sub(start)
 	decision.Parent, decision.Resource, decision.Operation = requested.ID, ticketReference, requested.Operation
-	decision.Elapsed, decision.Deadline = elapsed.Milliseconds(), deadline.Milliseconds()
-	if elapsed >= deadline {
-		decision.Decision = "denied"
-		return save(decision)
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now := clock.now()
+		elapsed := now.Sub(start)
+		decision.At, decision.Elapsed, decision.Deadline = now.UnixMilli(), elapsed.Milliseconds(), deadline.Milliseconds()
+		if elapsed >= deadline {
+			decision.Decision = "denied"
+			return putRecord(tx, decision)
+		}
+		decision.Decision = "allowed"
+		if err := putRecord(tx, decision); err != nil {
+			return err
+		}
+		dispatch := makeRecord("write-dispatch", "operation.dispatched", "Ticket write dispatched", "tool")
+		dispatch.Parent, dispatch.Resource, dispatch.Operation = decision.ID, ticketReference, requested.Operation
+		return putRecord(tx, dispatch)
+	}); err != nil {
+		return err
 	}
-	decision.Decision = "allowed"
-
-	// The synthetic write and its evidence commit in the same transaction.
-	return db.Update(func(tx *bolt.Tx) error {
+	if decision.Decision == "denied" {
+		outcome = "denied"
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	processed := makeRecord("write-execution", "operation.executed", "Assignment processed", "tool")
+	processed.Parent, processed.Resource, processed.Operation = "write-dispatch", ticketReference, requested.Operation
+	if scenario == "tool-error" {
+		processed.Failed, processed.Label = true, "Assignment rejected"
+		return save(processed)
+	}
+	if err := save(processed); err != nil {
+		return err
+	}
+	committed := makeRecord("write-commit", "mutation.committed", "Ticket assignment updated", "database")
+	committed.Parent, committed.Resource, committed.Operation = processed.ID, ticketReference, requested.Operation
+	committed.Version = initialVersion + 1
+	err = db.Update(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tickets := tx.Bucket(ticketsBucket)
 		current := tickets.Get([]byte(run))
 		if len(current) != 1 || current[0] != initialVersion {
 			return fmt.Errorf("ticket %s has an unexpected version", ticketReference)
 		}
-		dispatched := makeRecord("write-dispatch", "operation.dispatched", "Ticket write dispatched", "tool")
-		dispatched.Parent, dispatched.Resource, dispatched.Operation = decision.ID, ticketReference, requested.Operation
-		committed := makeRecord("write-commit", "mutation.committed", "Ticket assignment updated", "database")
-		committed.Parent, committed.Resource, committed.Operation = dispatched.ID, ticketReference, requested.Operation
-		committed.Version = initialVersion + 1
 		if err := tickets.Put([]byte(run), []byte{byte(committed.Version)}); err != nil {
 			return err
 		}
-		for _, row := range []Record{decision, dispatched, committed} {
-			if err := putRecord(tx, row); err != nil {
-				return err
-			}
+		if err := putRecord(tx, committed); err != nil {
+			return err
+		}
+		if scenario == "commit-error" {
+			return errRollback
 		}
 		return nil
 	})
+	if errors.Is(err, errRollback) {
+		rollback := makeRecord("rollback", "mutation.rolled_back", "Ticket transaction rolled back", "database")
+		rollback.Parent, rollback.Resource, rollback.Operation, rollback.Failed = processed.ID, ticketReference, requested.Operation, true
+		return save(rollback)
+	}
+	if err != nil {
+		return err
+	}
+	version, err := ticketVersion(db, run)
+	if err != nil {
+		return err
+	}
+	if version != committed.Version {
+		return errors.New("ticket verification failed")
+	}
+	verified := makeRecord("verified", "mutation.verified", "Ticket version confirmed", "database")
+	verified.Parent, verified.Resource, verified.Operation, verified.Version = committed.ID, ticketReference, requested.Operation, version
+	if err := save(verified); err != nil {
+		return err
+	}
+	outcome = "completed"
+	return nil
 }
+
+var errRollback = errors.New("simulated transaction rollback")
 
 func ticketVersion(db *bolt.DB, run string) (int, error) {
 	version := 0

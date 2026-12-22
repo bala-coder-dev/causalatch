@@ -13,6 +13,8 @@ import (
 func execute() error {
 	mode := flag.String("deadline", "normal", "demo deadline: normal or tight")
 	path := flag.String("db", filepath.Join("data", "causalatch.db"), "local evidence database")
+	scenario := flag.String("scenario", "success", "success, exhausted, tool-error or commit-error")
+	inspect := flag.String("inspect", "", "read an existing run by ID")
 	flag.Parse()
 	var deadline time.Duration
 	switch *mode {
@@ -31,12 +33,15 @@ func execute() error {
 		return err
 	}
 	defer db.Close()
-	id, err := newRunID()
-	if err != nil {
-		return err
-	}
-	if err := runIncident(context.Background(), db, id, deadline, realClock); err != nil {
-		return err
+	id := *inspect
+	if id == "" {
+		id, err = newRunID()
+		if err != nil {
+			return err
+		}
+		if err := simulate(context.Background(), db, id, deadline, realClock, *scenario); err != nil {
+			return fmt.Errorf("run %s: %w", id, err)
+		}
 	}
 	version, err := ticketVersion(db, id)
 	if err != nil {

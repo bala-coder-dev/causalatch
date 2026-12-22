@@ -2,7 +2,7 @@
 
 CausaLatch is a standalone incident debugger for multi-agent workflows. The showcase runs a synthetic helpdesk incident under two deadlines and follows a ticket update from request through the policy decision, dispatch, and authoritative ticket version. The local repository has its own Git history and data store.
 
-## Run the starter
+## Run the incident demo
 
 Install Go 1.25 or newer. From the project folder:
 
@@ -10,9 +10,15 @@ Install Go 1.25 or newer. From the project folder:
 go test ./...
 go run . -deadline normal
 go run . -deadline tight
+go run . -scenario exhausted
+go run . -scenario tool-error
+go run . -scenario commit-error
+go run . -inspect <run-id>
 ```
 
-Each invocation creates a run and emits the replay snapshot and ticket version as JSON. The runtime uses an embedded local database. It requires no external accounts or services.
+Each simulation creates a run and emits the replay snapshot and ticket version as JSON. The runtime uses an embedded local database. It requires no external accounts or services.
+
+Use the value of `replay.id` with `-inspect` to read a saved run without dispatching a second write. See [runtime architecture](ARCHITECTURE.md) for expected results and recovery limits.
 
 ## Architecture and build phases
 
