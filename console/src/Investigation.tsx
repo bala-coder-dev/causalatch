@@ -3,6 +3,7 @@ import { ArrowLeft, Copy, RotateCw } from 'lucide-react'
 import { api, duration, label, stamp, type Incident } from './api'
 import { CausalGraph } from './Graph'
 import { Status } from './Dashboard'
+import { Explanation } from './Explanation'
 import { Timeline } from './Timeline'
 import { Evidence } from './Evidence'
 import { useResource } from './useResource'
@@ -46,15 +47,19 @@ export function Investigation({ id, location, navigate }: {id:string;location:st
   const params=new URLSearchParams(location.split('?')[1])
   const selected=params.get('selection')??''
   const requestedView=params.get('view')
-  const view=requestedView==='timeline'||requestedView==='evidence'?requestedView:'graph'
+  const view=requestedView==='timeline'||requestedView==='evidence'||requestedView==='explanation'?requestedView:'graph'
   const go=(nextView:string,value:string)=>{
     const query=new URLSearchParams(params)
     query.set('view',nextView)
     if (value) query.set('selection',value)
     else query.delete('selection')
-    navigate(`/incidents/${id}?${query}`,true)
+    navigate(`/incidents/${id}?${query}`,nextView===view)
   }
   const select=(value:string)=>go(view,value)
+  const root=data?.graph.nodes.find(n=>n.id==='record:incident') ?? data?.graph.nodes[0]
+  const terminal=data?.graph.nodes.find(n=>n.id===data.explanation.terminalEvidence) ?? data?.graph.nodes.at(-1)
+  const verification=data?.explanation.mutations.some(m=>m.verified)?'Verified commit':
+    data?.explanation.mutations.length&&data.explanation.mutations.every(m=>m.outcome==='REJECTED_BEFORE_DISPATCH')?'Writes blocked':'Verification unknown'
   return <>
     <button className="text-button back" onClick={()=>navigate('/')}><ArrowLeft size={15}/> All incidents</button>
     <header className="page-heading"><div><h1>Investigation</h1><div className="id-row"><code>{id}</code>
@@ -66,14 +71,16 @@ export function Investigation({ id, location, navigate }: {id:string;location:st
     {data&&<>
       <section className="panel summary-strip"><Status value={data.explanation.outcome}/><span>{data.explanation.summary}</span>
         <span>Runtime <strong>{data.explanation.runtimeEvidence}</strong></span><span>Telemetry <strong>{data.explanation.telemetryEvidence}</strong></span>
-        <span>{data.explanation.issues.length} evidence issues</span></section>
-      <nav className="views" aria-label="Investigation views">{['graph','timeline','evidence'].map(tab=>
+        <span>Duration <strong>{root&&terminal?duration(root.startNs,terminal.endNs):'—'}</strong></span>
+        <span>{verification}</span><span>{data.explanation.issues.length} evidence issues</span></section>
+      <nav className="views" aria-label="Investigation views">{['graph','timeline','evidence','explanation'].map(tab=>
         <button className={view===tab?'view active':'view'} aria-current={view===tab?'page':undefined} key={tab}
           onClick={()=>go(tab,selected)}>{label(tab)}</button>)}</nav>
       <div className="workspace">
         {view==='graph'&&<CausalGraph graph={data.graph} selected={selected} select={select}/>}
         {view==='timeline'&&<Timeline nodes={data.graph.nodes} selected={selected} select={select} inspect={value=>go('evidence',value)}/>}
         {view==='evidence'&&<Evidence incident={data} selected={selected} select={select} open={value=>go('graph',value)}/>}
+        {view==='explanation'&&<Explanation incident={data} open={value=>go('graph',value)} evidence={value=>go('evidence',value)}/>}
         <Inspector incident={data} selected={selected} select={select}/></div>
     </>}
   </>
