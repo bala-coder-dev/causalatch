@@ -69,6 +69,51 @@ docker compose down
 
 ClickHouse data survives `docker compose down`. See [the architecture](ARCHITECTURE.md) for privacy, identity and retry semantics.
 
+## Investigate a saved incident
+
+Start Compose, generate a run with OTLP enabled, then start the investigation API in a separate terminal using the same local database.
+
+```powershell
+docker compose up -d --build --wait
+$env:OTEL_EXPORTER_OTLP_ENDPOINT = 'http://127.0.0.1:4318'
+$run = go run . -telemetry http -deadline normal | ConvertFrom-Json
+$run.replay.id
+```
+
+```powershell
+$env:CLICKHOUSE_URL = 'http://127.0.0.1:8123/'
+$env:CLICKHOUSE_USER = 'default'
+go run . -listen 127.0.0.1:8090
+```
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8090/api/v1/incidents
+$base = 'http://127.0.0.1:8090/api/v1/incidents'
+Invoke-RestMethod "$base/<run-id>/explanation" | ConvertTo-Json -Depth 12
+```
+
+Replace `<run-id>` with the emitted ID. A completed write shows `COMMITTED` with `verified: true`. Generate a `-deadline tight` run for a denied write or use `-scenario commit-error` to compare a rollback. Without `CLICKHOUSE_URL` the API reports telemetry as disabled and can still inspect bbolt records.
+
+| GET endpoint | Result |
+| --- | --- |
+| `/api/v1/incidents?limit=25&after=<run-id>` | Paginated bbolt run IDs in key order |
+| `/api/v1/incidents/{runID}` | Investigation snapshot |
+| `/api/v1/incidents/{runID}/graph` | Nodes, typed edges, and issues |
+| `/api/v1/incidents/{runID}/timeline` | Chronological nodes and ordering issues |
+| `/api/v1/incidents/{runID}/evidence` | Recorded mutation stages and current ticket version |
+| `/api/v1/incidents/{runID}/explanation` | Outcome, provenance, retries, waits, decisions, and missing evidence |
+
+A cursor resumes after the supplied ID. Refresh an incident to read late telemetry. Run both integration suites and the scale benchmarks from the repository root:
+
+```powershell
+$env:CAUSALATCH_INTEGRATION = '1'
+go test -p 1 -count=1 -v ./... -run '^TestCompose(Pipeline|Investigation)$'
+Remove-Item Env:CAUSALATCH_INTEGRATION
+go test ./internal/replay -run '^$' -bench '^BenchmarkInvestigation$' -benchmem
+```
+
+See [Phase 3 architecture and limits](PHASE3.md) for data ownership and verification semantics.
+
 ## Related work
 
 Agent observability and replay are established categories. See [AgentMesh](https://github.com/raghuece455/AgentMesh), [AgentTrace](https://github.com/jimmybentley/AgentTrace), and [TraceBloom](https://github.com/hugo-vicente11/TraceBloom). CausaLatch develops its own write evidence model and controlled comparison fixture.

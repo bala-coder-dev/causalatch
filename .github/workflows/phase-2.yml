@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, phase-2/telemetry-ingestion]
+    branches: [main, phase-2/telemetry-ingestion, phase-3/causal-reconstruction]
 
 permissions:
   contents: read
@@ -41,10 +41,10 @@ jobs:
         run: |
           docker compose up -d --build --wait --wait-timeout 120
           curl --fail --silent --retry 20 --retry-connrefused http://127.0.0.1:13133/
-      - name: Test Collector HTTP and gRPC against ClickHouse
+      - name: Test telemetry and incident reconstruction against ClickHouse
         env:
           CAUSALATCH_INTEGRATION: '1'
-        run: go test -count=1 -v ./internal/telemetry -run '^TestComposePipeline$'
+        run: go test -p 1 -count=1 -v ./... -run '^TestCompose(Pipeline|Investigation)$'
       - name: Collect failed service diagnostics
         if: failure()
         run: docker compose logs --tail 80
