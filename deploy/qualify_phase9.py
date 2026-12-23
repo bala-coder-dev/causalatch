@@ -26,6 +26,7 @@ WORKLOADS = {
     "phase7-20000": ("^TestPhase7LivePolling$/^20000$", "TestPhase7LivePolling/20000"),
     "phase8-restart": ("^TestPhase8LiveRestartDuringRead$", "TestPhase8LiveRestartDuringRead"),
 }
+CONTAINERS = tuple(f"{PROJECT}-{service}-1" for service in ("clickhouse", "normalizer", "collector"))
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -75,6 +76,60 @@ def test_evidence(logfile, expected):
     return observed, metrics, diagnostics
 
 
+def measure_resources(case, tree, command, env):
+    # The test can finish before the CLI's first sample. Keep initial and
+    # recovery snapshots and identify the in-flight stream separately.
+    stats = ["docker", "stats", "--format", "{{json .}}"]
+    run(stats + ["--no-stream", *CONTAINERS], case / "resources-before.jsonl", tree, timeout=15)
+    with (case / "resources-during.jsonl").open("wb") as samples:
+        with subprocess.Popen(stats + list(CONTAINERS), cwd=tree, stdout=samples, stderr=subprocess.STDOUT) as sampler:
+            try:
+                start = time.monotonic()
+                code = run(command, case / "go-test.jsonl", tree, env)
+                elapsed = round(time.monotonic() - start, 3)
+            finally:
+                sampler.terminate()
+                try:
+                    sampler.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    sampler.kill()
+    run(stats + ["--no-stream", *CONTAINERS], case / "resources-after.jsonl", tree, timeout=15)
+    return code, elapsed
+
+
+def resource_evidence(case):
+    samples = {name: [] for name in CONTAINERS}
+    scale = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+    for stage in ("before", "during", "after"):
+        for line in (case / f"resources-{stage}.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+                size, _, _ = row["MemUsage"].partition("/")
+                match = re.fullmatch(r"\s*([\d.]+)\s*(B|KiB|MiB|GiB)\s*", size)
+                if not match:
+                    continue
+                memory = int(float(match[1]) * scale[match[2]])
+                if memory:
+                    samples[row["Name"]].append((stage, float(row["CPUPerc"].rstrip("%")), memory))
+            except (ValueError, KeyError, TypeError):
+                continue
+    evidence = []
+    missing = []
+    for name, observations in samples.items():
+        during = [row for row in observations if row[0] == "during"]
+        if not observations:
+            missing.append(name)
+            continue
+        selected = during or observations
+        evidence.append(
+            f"container={name} samples={len(observations)} in_flight={len(during)} "
+            f"scope={'during' if during else 'before/after'} "
+            f"sampled_peak_cpu_pct={max(row[1] for row in selected):.2f} "
+            f"sampled_peak_memory_bytes={max(row[2] for row in selected)}"
+        )
+    return evidence, missing
+
+
 def run_trial(tree, folder, label, run_id, number):
     folder.mkdir(parents=True)
     override = folder / "compose.qualification.json"
@@ -86,7 +141,7 @@ def run_trial(tree, folder, label, run_id, number):
                "-f", "compose.perf.yaml", "-f", str(override)]
     env = os.environ | {
         "CAUSALATCH_QUALIFICATION": "1", "CAUSALATCH_PERF": "1",
-        "CAUSALATCH_PERF_STATS": "1", "CAUSALATCH_PERF_SMOKE": "0",
+        "CAUSALATCH_PERF_STATS": "0", "CAUSALATCH_PERF_SMOKE": "0",
         "CAUSALATCH_PERF_RESTART": "1",
     }
     results = []
@@ -99,15 +154,17 @@ def run_trial(tree, folder, label, run_id, number):
             case = folder / workload
             case.mkdir()
             raw = case / "go-test.jsonl"
-            start = time.monotonic()
+            evidence, missing = [], []
             if setup == 0:
-                code = run(["go", "test", "-count=1", "-v", "-json", ".", "-run", selector],
-                           raw, tree, env)
+                code, elapsed = measure_resources(
+                    case, tree, ["go", "test", "-count=1", "-v", "-json", ".", "-run", selector], env)
+                evidence, missing = resource_evidence(case)
             else:
-                code = setup
+                code, elapsed = setup, 0
                 raw.write_text(f"setup failed with exit {setup}; see ../setup.log\n", encoding="utf-8")
-            elapsed = round(time.monotonic() - start, 3)
             observed, metrics, diagnostics = test_evidence(raw, expected)
+            if missing:
+                diagnostics.append("Docker resource data missing for " + ", ".join(missing))
             run(compose + ["logs", "--no-color", "--timestamps"], case / "services.log", tree)
             run(compose + ["ps", "--all", "--format", "json"], case / "containers.json", tree)
             if setup == 0:
@@ -117,8 +174,8 @@ def run_trial(tree, folder, label, run_id, number):
                     case / "clickhouse-errors.tsv", tree)
             results.append({
                 "workload": workload, "revision": label, "trial": number,
-                "pass": code == 0 and observed, "exit": code, "seconds": elapsed,
-                "metrics": metrics, "diagnostics": diagnostics,
+                "pass": code == 0 and observed and not missing, "exit": code, "seconds": elapsed,
+                "metrics": metrics + evidence, "diagnostics": diagnostics,
                 "directory": case.relative_to(folder.parent.parent).as_posix(),
             })
     finally:
