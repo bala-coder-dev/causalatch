@@ -52,55 +52,62 @@ func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) err
 func (r incidentReader) Incident(ctx context.Context, run string) (replay.RuntimeEvidence, error) {
 	var result replay.RuntimeEvidence
 	err := r.view(ctx, func(tx *bolt.Tx) error {
-		records := tx.Bucket(recordsBucket)
-		if records == nil {
-			return replay.ErrNotFound
-		}
-		bucket := records.Bucket([]byte(run))
-		if bucket == nil {
-			return replay.ErrNotFound
-		}
-		if tickets := tx.Bucket(ticketsBucket); tickets != nil {
-			if value := tickets.Get([]byte(run)); len(value) == 1 {
-				version := int(value[0])
-				result.TicketVersion = &version
-			}
-		}
-		if conflicts := tx.Bucket(conflictsBucket); conflicts != nil {
-			result.Conflict = conflicts.Get([]byte(run)) != nil
-		}
-		remaining := 8 << 20
-		return bucket.ForEach(func(key, data []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			remaining -= len(data)
-			if len(result.Records) >= replay.MaxEvidence || remaining < 0 {
-				return replay.ErrLimit
-			}
-			var row Record
-			if err := json.Unmarshal(data, &row); err != nil {
-				return err
-			}
-			if row.Run != run || row.ID == "" || row.ID != string(key) {
-				return errors.New("runtime record identity does not match its storage key")
-			}
-			const maxLabelBytes = 256
-			if len(row.ID) > maxLabelBytes || len(row.Kind) > maxLabelBytes {
-				return replay.ErrLimit
-			}
-			result.Records = append(result.Records, replay.Record{
-				ID: row.ID, Kind: row.Kind, Parent: row.Parent, Operation: row.Operation, Resource: row.Resource,
-				AtMS: row.At, Sequence: row.Sequence, Failed: row.Failed, Decision: row.Decision, Version: row.Version,
-				DeadlineMS: row.Deadline, ElapsedMS: row.Elapsed, WaitFor: row.WaitFor,
-			})
-			return nil
-		})
+		var err error
+		result, err = readRuntimeEvidence(ctx, tx, run)
+		return err
 	})
 	if err != nil {
 		return replay.RuntimeEvidence{}, err
 	}
 	return result, nil
+}
+
+func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string) (result replay.RuntimeEvidence, err error) {
+	records := tx.Bucket(recordsBucket)
+	if records == nil {
+		return result, replay.ErrNotFound
+	}
+	bucket := records.Bucket([]byte(run))
+	if bucket == nil {
+		return result, replay.ErrNotFound
+	}
+	if tickets := tx.Bucket(ticketsBucket); tickets != nil {
+		if value := tickets.Get([]byte(run)); len(value) == 1 {
+			version := int(value[0])
+			result.TicketVersion = &version
+		}
+	}
+	if conflicts := tx.Bucket(conflictsBucket); conflicts != nil {
+		result.Conflict = conflicts.Get([]byte(run)) != nil
+	}
+	remaining := 8 << 20
+	err = bucket.ForEach(func(key, data []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		remaining -= len(data)
+		if len(result.Records) >= replay.MaxEvidence || remaining < 0 {
+			return replay.ErrLimit
+		}
+		var row Record
+		if err := json.Unmarshal(data, &row); err != nil {
+			return err
+		}
+		if row.Run != run || row.ID == "" || row.ID != string(key) {
+			return errors.New("runtime record identity does not match its storage key")
+		}
+		const maxLabelBytes = 256
+		if len(row.ID) > maxLabelBytes || len(row.Kind) > maxLabelBytes {
+			return replay.ErrLimit
+		}
+		result.Records = append(result.Records, replay.Record{
+			ID: row.ID, Kind: row.Kind, Parent: row.Parent, Operation: row.Operation, Resource: row.Resource,
+			AtMS: row.At, Sequence: row.Sequence, Failed: row.Failed, Decision: row.Decision, Version: row.Version,
+			DeadlineMS: row.Deadline, ElapsedMS: row.Elapsed, WaitFor: row.WaitFor,
+		})
+		return nil
+	})
+	return result, err
 }
 
 func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]string, error) {

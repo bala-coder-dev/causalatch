@@ -34,7 +34,7 @@ func TestMutationOutcomes(t *testing.T) {
 				{ID: "dispatch", Kind: "operation.dispatched", Parent: "policy"},
 				{ID: "execution", Kind: "operation.executed", Parent: "dispatch"},
 				{ID: "commit", Kind: "mutation.committed", Parent: "execution", Version: 2},
-				{ID: "verify", Kind: "mutation.verified", Parent: "commit", Version: 2},
+				{ID: VerificationRecordID, Kind: "mutation.verified", Parent: "commit", Version: 2},
 			}[:tc.records]
 			if tc.edit != nil {
 				tc.edit(records)
@@ -80,7 +80,7 @@ func TestContradictoryRuntimeNeverVerifies(t *testing.T) {
 				{ID: "dispatch", Kind: "operation.dispatched", Parent: "policy"},
 				{ID: "execution", Kind: "operation.executed", Parent: "dispatch"},
 				{ID: "commit", Kind: "mutation.committed", Parent: "execution", Version: 2},
-				{ID: "verify", Kind: "mutation.verified", Parent: "commit", Version: 2},
+				{ID: VerificationRecordID, Kind: "mutation.verified", Parent: "commit", Version: 2},
 				{ID: "terminal", Kind: "incident.completed"},
 			}
 			version := 2

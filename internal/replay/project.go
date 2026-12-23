@@ -125,22 +125,17 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 		graph.Issues = append(graph.Issues, Issue{Code: "telemetry_" + telemetry})
 	}
 	records := make(map[string]Record)
-	terminals := []Record{}
+	var terminal terminalEvidence
 	for _, record := range runtime.Records {
 		records[recordNode(record.ID)] = record
-		switch record.Kind {
-		case "incident.completed", "incident.denied", "incident.cancelled", "incident.failed":
-			terminals = append(terminals, record)
-		}
+		terminal.observe(record)
 	}
-	terminal := ""
-	if len(terminals) == 1 && !runtime.Conflict {
-		terminal = terminals[0].Kind
-		explanation.Outcome = terminal
-		explanation.TerminalEvidence = recordNode(terminals[0].ID)
+	if terminal.count == 1 && !runtime.Conflict {
+		explanation.Outcome = terminal.record.Kind
+		explanation.TerminalEvidence = recordNode(terminal.record.ID)
 		explanation.Complete = telemetry == "present" || telemetry == "disabled"
 		explanation.Confidence = "authoritative_terminal_record"
-	} else if len(terminals) > 1 || runtime.Conflict {
+	} else if terminal.count > 1 || runtime.Conflict {
 		graph.Issues = append(graph.Issues, Issue{Code: "conflicting_runtime_evidence"})
 	} else {
 		graph.Issues = append(graph.Issues, Issue{Code: "missing_terminal_record"})
@@ -164,8 +159,8 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 	previousEdges := len(graph.Edges)
 	// Multiple authoritative terminal claims are contradictory. Absence alone
 	// can be the result of a crash after an independently verified write.
-	runtime.Conflict = runtime.Conflict || len(terminals) > 1
-	explanation.Mutations = verifyMutations(runtime, terminal, &graph)
+	runtime.Conflict = runtime.Conflict || terminal.count > 1
+	explanation.Mutations = verifyMutations(runtime, terminal.selectRecord(runtime.Conflict), &graph, nil)
 	explanation.Summary = "Runtime evidence does not establish a terminal outcome."
 	if explanation.TerminalEvidence != "" {
 		explanation.Summary = "A bbolt terminal record establishes the incident outcome."

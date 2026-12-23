@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"causalatch/internal/replay"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -246,7 +247,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 		if len(value) != 1 || int(value[0]) != committed.Version {
 			return errors.New("ticket verification failed")
 		}
-		verified := makeRecord("verified", "mutation.verified", "Ticket version confirmed", "database")
+		verified := makeRecord(replay.VerificationRecordID, "mutation.verified", "Ticket version confirmed", "database")
 		verified.Parent, verified.Resource, verified.Operation, verified.Version = committed.ID, ticketReference, requested.Operation, int(value[0])
 		return putRecord(tx, verified)
 	}); err != nil {

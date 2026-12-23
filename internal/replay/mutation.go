@@ -23,11 +23,63 @@ type Mutation struct {
 	Missing  []string `json:"missing"`
 }
 
-func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []Mutation {
+const VerificationRecordID = "verified"
+
+// MutationProof describes what the authoritative snapshot permits for one
+// request. Eligible means that an independent check can be recorded now.
+type MutationProof struct {
+	RequestID string
+	Commit    Record
+	Verified  bool
+	Eligible  bool
+	Missing   []string
+}
+
+type terminalEvidence struct {
+	record Record
+	count  int
+}
+
+func (t *terminalEvidence) observe(r Record) {
+	switch r.Kind {
+	case "incident.completed", "incident.denied", "incident.cancelled", "incident.failed":
+		t.record = r
+		t.count++
+		if r.ID != "terminal" || (r.Failed && (r.Kind == "incident.completed" || r.Kind == "incident.denied")) {
+			t.count++
+		}
+	default:
+		if r.ID == "terminal" {
+			t.count += 2
+		}
+	}
+}
+
+func (t terminalEvidence) selectRecord(conflict bool) Record {
+	if conflict || t.count != 1 {
+		return Record{}
+	}
+	return t.record
+}
+
+func ProveMutation(runtime RuntimeEvidence, requestID string) MutationProof {
+	var terminal terminalEvidence
+	for _, r := range runtime.Records {
+		terminal.observe(r)
+	}
+	runtime.Conflict = runtime.Conflict || terminal.count > 1
+	proof := MutationProof{RequestID: requestID}
+	verifyMutations(runtime, terminal.selectRecord(runtime.Conflict), &Graph{}, &proof)
+	return proof
+}
+
+func verifyMutations(runtime RuntimeEvidence, terminal Record, graph *Graph, proof *MutationProof) []Mutation {
 	children := map[string][]Record{}
 	requests := []Record{}
 	seeded := 0
+	var seed Record
 	conflictingSeed := false
+	canonicalOccupied := false
 	var decisions, dispatches, executions, commits, verifications, rollbacks int
 	for _, r := range runtime.Records {
 		if r.Kind == "mutation.requested" {
@@ -36,7 +88,9 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 		if r.Kind == "state.seeded" {
 			conflictingSeed = conflictingSeed || seeded != 0 || r.Version <= 0 || r.Failed
 			seeded = r.Version
+			seed = r
 		}
+		canonicalOccupied = canonicalOccupied || r.ID == VerificationRecordID
 		switch r.Kind {
 		case "policy.evaluated":
 			decisions++
@@ -70,6 +124,9 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 		m := Mutation{Request: recordNode(request.ID), Outcome: "UNKNOWN", Stages: []Stage{{Name: "requested", Evidence: recordNode(request.ID)}}, Missing: []string{}}
 		previous := request
 		broken := false
+		ordered := request.Sequence > 0
+		var commit Record
+		eligible := false
 		step := func(name string, kinds ...string) (Record, bool) {
 			var candidate Record
 			count := 0
@@ -96,6 +153,7 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 			source, target := recordNode(previous.ID), recordNode(candidate.ID)
 			graph.Edges = append(graph.Edges, Edge{"mutation_evidence|" + source + "|" + target, source, target, "mutation_evidence", "bbolt"})
 			previous = candidate
+			ordered = ordered && candidate.Sequence > 0
 			stage := Stage{Name: name, Evidence: target, Failed: candidate.Failed, Version: candidate.Version, ElapsedMS: candidate.ElapsedMS, DeadlineMS: candidate.DeadlineMS}
 			if slices.Contains([]string{"allowed", "denied"}, candidate.Decision) {
 				stage.Decision = candidate.Decision
@@ -136,31 +194,54 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 								m.Missing = append(m.Missing, "unchanged_ticket_version")
 							}
 						case result.Version > 0:
+							commit = result
+							if conflictingSeed || seeded <= 0 || result.Version-seeded != 1 ||
+								(seed.Resource != "" && seed.Resource != request.Resource) ||
+								seed.Sequence <= 0 || seed.Sequence >= request.Sequence {
+								m.Missing = append(m.Missing, "valid_seed_to_commit_transition")
+							}
+							if runtime.TicketVersion == nil || *runtime.TicketVersion != result.Version {
+								m.Missing = append(m.Missing, "matching_current_ticket_version")
+							}
+							consistentTerminal := terminal.Kind != "incident.denied" &&
+								(terminal.Kind == "" || terminal.Sequence > result.Sequence) &&
+								((terminal.Kind != "incident.failed" && terminal.Kind != "incident.cancelled") || terminal.Failed)
+							if !consistentTerminal {
+								m.Missing = append(m.Missing, "consistent_terminal_outcome")
+							}
+							if request.Operation == "" || request.Resource == "" {
+								m.Missing = append(m.Missing, "mutation_identity")
+							}
+							if !ordered {
+								m.Missing = append(m.Missing, "ordered_mutation_evidence")
+							}
+							eligible = len(m.Missing) == 0 && !canonicalOccupied && verifications == 0 &&
+								terminal.Kind != "incident.completed"
 							if verified, ok := step("verified", "mutation.verified"); ok {
+								if verified.ID != VerificationRecordID || verified.Sequence <= result.Sequence || verified.AtMS <= 0 {
+									m.Missing = append(m.Missing, "canonical_verification")
+								}
 								if verified.Version != result.Version {
 									m.Missing = append(m.Missing, "matching_verification_version")
 									graph.Issues = append(graph.Issues, Issue{"verification_version_mismatch", recordNode(verified.ID), recordNode(result.ID)})
 								}
-								if conflictingSeed || seeded <= 0 || result.Version-seeded != 1 {
-									m.Missing = append(m.Missing, "valid_seed_to_commit_transition")
-								}
-								if runtime.TicketVersion == nil || *runtime.TicketVersion != result.Version {
-									m.Missing = append(m.Missing, "matching_current_ticket_version")
-								}
-								if terminal == "incident.denied" {
+								if consistentTerminal && terminal.Kind == "incident.completed" &&
+									terminal.Sequence > 0 && terminal.Sequence <= verified.Sequence {
 									m.Missing = append(m.Missing, "consistent_terminal_outcome")
-								}
-								if request.Operation == "" || request.Resource == "" {
-									m.Missing = append(m.Missing, "mutation_identity")
 								}
 								if len(m.Missing) == 0 {
 									m.Outcome, m.Verified = "COMMITTED", true
 								}
+							} else if consistentTerminal && terminal.Kind == "incident.completed" {
+								m.Missing = append(m.Missing, "consistent_terminal_outcome")
+							}
+							if !m.Verified && canonicalOccupied && verifications == 0 {
+								m.Missing = append(m.Missing, "canonical_verification")
 							}
 						default:
 							graph.Issues = append(graph.Issues, Issue{"invalid_commit_version", recordNode(result.ID), ""})
 						}
-					} else if !broken && commits+rollbacks == 0 && !conflictingSeed && terminal == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
+					} else if !broken && commits+rollbacks == 0 && !conflictingSeed && terminal.Kind == "incident.failed" && seeded > 0 && runtime.TicketVersion != nil && *runtime.TicketVersion == seeded {
 						m.Outcome = "EXECUTED_NOT_COMMITTED"
 					}
 				}
@@ -171,6 +252,10 @@ func verifyMutations(runtime RuntimeEvidence, terminal string, graph *Graph) []M
 		if runtime.Conflict || conflictingWrites || request.Failed {
 			m.Outcome = "UNKNOWN"
 			m.Verified = false
+			eligible = false
+		}
+		if proof != nil && proof.RequestID == request.ID {
+			proof.Commit, proof.Verified, proof.Eligible, proof.Missing = commit, m.Verified, eligible, m.Missing
 		}
 		results = append(results, m)
 	}
