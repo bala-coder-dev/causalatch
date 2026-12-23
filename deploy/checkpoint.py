@@ -201,8 +201,8 @@ def capture(args):
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as bolts:
         try:
             metadata = json.loads(bolts.stdout.readline())
-            require(metadata["Spool"]["Endpoint"] == endpoint and not metadata["Spool"]["Mismatch"],
-                    "spool and source do not establish one healthy destination identity")
+            require(metadata["Spool"]["Endpoint"] == endpoint,
+                    "source endpoint differs from the original spool binding")
             write(stage / "telemetry.db.initialized", b"")
             start_warehouse(name, volume)
             try:
@@ -283,7 +283,7 @@ def restore(args):
             "incompatible ClickHouse release or image")
     require(image_id(manifest["normalizer_image"]) == manifest["normalizer_image"],
             "original normalizer image unavailable")
-    require(TABLE_UUID.fullmatch(original["TableUUID"]) and original["Endpoint"] and not original["Mismatch"],
+    require(TABLE_UUID.fullmatch(original["TableUUID"]) and original["Endpoint"] and type(original["Mismatch"]) is bool,
             "invalid original destination binding")
     root = private(args.root)
     token = uuid.uuid4().hex

@@ -36,6 +36,8 @@ python3 deploy/checkpoint.py restore --binary ./causalatch \
 
 Restore checks the catalog and all component hashes, then stages fenced files under a fresh investigation directory. It opens bbolt strictly read-only, checks database structure and runtime storage keys, and validates the original spool marker, identity ledger, and queue accounting. It never calls the initializing runtime opener. It restores the ClickHouse archive into a precreated, empty table in a fresh isolated volume. The database comparison includes the original table UUID, canonical DDL, and streamed logical rows. It stops the isolated container before publishing `investigation.json`. Treat directories without that file as incomplete. Review or discard them using their unique investigation IDs.
 
+A structurally valid spool with a persisted destination mismatch can be captured if the configured endpoint and the source table UUID still match its original binding. The checkpoint and restored spool retain the mismatch flag and binding. Investigation leaves the normalizer and delivery disabled. If the original table is unavailable or has been replaced, full checkpoint capture still fails.
+
 A newer checkpoint in the catalog makes an older bundle stale by default. `--allow-stale` permits investigation of an older checkpoint. Every restore stays fenced. For runtime-only investigation, use the existing authenticated/read-only investigation configuration pointed at the staged runtime file. Use a local isolated ClickHouse reader for the restored warehouse volume. Do not attach a producer or normalizer to the investigation volume.
 
 | Compatibility input | Required match |
@@ -45,10 +47,12 @@ A newer checkpoint in the catalog makes an older bundle stale by default. `--all
 | Schema | Source uses the supported versionless `ReplacingMergeTree` layout. Restored DDL and native archive definition must match. |
 | ClickHouse release and image | Exact release `25.8.15.35` and the captured Docker image ID. |
 | Normalizer | The source normalizer Docker image ID must be available for compatibility validation. Restore does not start it. |
-| bbolt spool and runtime | Existing file formats, initialization marker, transaction identities, and storage binding must validate. |
+| bbolt spool and runtime | Existing file formats, initialization marker, transaction identities, and storage binding must validate. The persisted mismatch flag must match the restored spool. |
 
 ## Verification
 
 The Compose fixture includes two incident runs, one verified and one committed with verification absent. It includes three admitted telemetry identities and two outstanding spans, one of which already exists in ClickHouse. It checks the original UUID, the preserved overlap, exact and conflicting retries against a disposable spool copy, and replay outcomes. CI collects backup and restore wall time, operator process peak RSS, component sizes, and Compose diagnostics. Operator RSS excludes the separate ClickHouse server process.
+
+The fixture also captures and restores a second checkpoint after recording a real mismatch on the disposable source spool. It compares the restored spool hash and destination binding, checks that the normalizer rejects the staged fence, and checks that the persisted mismatch alone blocks admission on a writable test copy.
 
 Crash-consistent recovery preserves the data that each store can recover after a crash. Separate crash-consistent files can describe different instants. This workflow takes database-supported snapshots under a common writer fence. It preserves genuine incomplete incident evidence from before the checkpoint, and recovery makes no claims about writes after that checkpoint.

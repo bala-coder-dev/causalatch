@@ -92,6 +92,64 @@ func TestCheckpointRestoredPendingRetry(t *testing.T) {
 	}
 }
 
+func TestCheckpointMismatchFixture(t *testing.T) {
+	path := os.Getenv("CAUSALATCH_CHECKPOINT_MISMATCH_SOURCE")
+	if path == "" {
+		t.Skip("Compose fixture")
+	}
+	spool, err := OpenSpool(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	// A definitive endpoint mismatch persists the marker without contacting
+	// a replacement destination or modifying the original binding.
+	if err := spool.PrepareDelivery(t.Context(), ClickHouse{URL: "http://different.invalid/"}); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("failed to persist destination mismatch", err)
+	}
+}
+
+func TestCheckpointRestoredMismatch(t *testing.T) {
+	path := os.Getenv("CAUSALATCH_CHECKPOINT_MISMATCH_RESTORED")
+	if path == "" {
+		t.Skip("Compose fixture")
+	}
+	if spool, err := OpenSpool(path); err == nil {
+		spool.Close()
+		t.Fatal("staged mismatched spool was writable")
+	} else if err.Error() != "store is fenced for checkpoint or investigation" {
+		t.Fatal("staged spool must be blocked by its writer fence", err)
+	}
+	// Exercise admission on a disposable copy with writable permissions and no
+	// fence. This isolates the persisted mismatch from the staged writer fence.
+	copyPath := filepath.Join(t.TempDir(), "telemetry.db")
+	if err := os.Chmod(filepath.Dir(copyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", ".initialized"} {
+		raw, err := os.ReadFile(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath+suffix, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spool, err := OpenSpool(copyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	before := observedCounts(t, spool)
+	span := Span{TraceID: "abcdef0123456789abcdef0123456789", SpanID: "0000000000000004"}
+	if err := spool.admit(t.Context(), []Span{span}); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("persisted mismatch did not block new admission", err)
+	}
+	if before != observedCounts(t, spool) || !spool.mismatch.Load() {
+		t.Fatal("rejected admission changed accounting or cleared mismatch")
+	}
+}
+
 func testSpool(t testing.TB, limits spoolLimits) (*Spool, string) {
 	t.Helper()
 	dir := t.TempDir()

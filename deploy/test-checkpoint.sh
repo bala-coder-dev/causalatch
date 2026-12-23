@@ -15,13 +15,17 @@ export CAUSALATCH_DURABLE_PASSWORD_FILE="$root/credentials/writer"
 printf 'services:\n  normalizer:\n    volumes:\n      - "%s:/spool"\n' "$root/spool" > "$root/override.yaml"
 compose=(docker compose -p "$project" -f compose.durable.yaml -f "$root/override.yaml")
 target=''
+mismatch_target=''
 cleanup() {
   "${compose[@]}" logs --no-color > "$evidence/source.log" 2>&1 || true
   "${compose[@]}" down --volumes || true
-  if [ -n "$target" ] && sudo test -f "$target/investigation.json"; then
-    volume=$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["warehouse_volume"])' "$target/investigation.json")
-    [[ $volume =~ ^causalatch-investigation-[0-9a-f]{32}$ ]] && docker volume rm "$volume" || true
-  fi
+  local restored volume
+  for restored in "$target" "$mismatch_target"; do
+    if [ -n "$restored" ] && sudo test -f "$restored/investigation.json"; then
+      volume=$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["warehouse_volume"])' "$restored/investigation.json")
+      [[ $volume =~ ^causalatch-investigation-[0-9a-f]{32}$ ]] && docker volume rm "$volume" || true
+    fi
+  done
 }
 trap cleanup EXIT
 go build -o "$root/causalatch" .
@@ -106,6 +110,7 @@ target, bundle = map(Path, sys.argv[1:3])
 restored = json.loads((target / "investigation.json").read_bytes())
 manifest = json.loads((bundle / "manifest.json").read_bytes())
 assert restored["binding"]["TableUUID"] == sys.argv[3]
+assert restored["binding"]["Mismatch"] is False
 assert restored["binding"]["OutstandingSpans"] == 2
 assert restored["binding"]["Identities"] == 3
 assert manifest["logical"]["rows"] == 2
@@ -207,3 +212,48 @@ if "${checkpoint[@]}" restore --allow-stale --bundle "$bundle" --catalog "$root/
   echo 'Restore accepted corrupt component' >&2
   exit 1
 fi
+
+# Only the disposable source fixture is opened to record the mismatch. The
+# Compose writers remain stopped and the source warehouse stays disconnected.
+sudo rm -- "$root/runtime.db.checkpoint-fence" "$root/spool/telemetry.db.checkpoint-fence"
+sudo env "PATH=$PATH" CAUSALATCH_CHECKPOINT_MISMATCH_SOURCE="$root/spool/telemetry.db" \
+  "$cp" test -count=1 -v ./internal/telemetry -run '^TestCheckpointMismatchFixture$'
+"${checkpoint[@]}" backup --project "$project" --binary "$root/causalatch" \
+  --runtime "$root/runtime.db" --spool "$root/spool/telemetry.db" --root "$root/archives" > "$evidence/mismatch-backup-path.txt"
+mismatch_bundle=$(cat "$evidence/mismatch-backup-path.txt")
+"${checkpoint[@]}" publish --bundle "$mismatch_bundle" --catalog "$root/catalog"
+"${checkpoint[@]}" restore --bundle "$mismatch_bundle" --catalog "$root/catalog" \
+  --binary "$root/causalatch" --root "$root/restored" > "$evidence/mismatch-restore-path.txt"
+mismatch_target=$(cat "$evidence/mismatch-restore-path.txt")
+sudo cat "$mismatch_target/investigation.json" > "$evidence/mismatch-investigation.json"
+sudo cat "$mismatch_bundle/manifest.json" > "$evidence/mismatch-manifest.json"
+sudo env "PATH=$PATH" CAUSALATCH_CHECKPOINT_MISMATCH_RESTORED="$mismatch_target/telemetry.db" \
+  "$cp" test -count=1 -v ./internal/telemetry -run '^TestCheckpointRestoredMismatch$'
+
+image=$(docker inspect -f '{{.Image}}' "$normalizer")
+if timeout 20s docker run --rm --network none --read-only --user 0:0 \
+  --mount "type=bind,source=$mismatch_target,target=/spool,readonly" \
+  --mount "type=bind,source=$CAUSALATCH_DURABLE_PASSWORD_FILE,target=/run/secrets/writer,readonly" \
+  -e CLICKHOUSE_URL=http://clickhouse:8123/ -e CLICKHOUSE_USER=spool_writer \
+  -e CLICKHOUSE_PASSWORD_FILE=/run/secrets/writer -e CAUSALATCH_TELEMETRY_SPOOL=/spool/telemetry.db \
+  "$image" > "$evidence/mismatch-normalizer.log" 2>&1; then
+  echo 'Normalizer unexpectedly started with a staged mismatched spool' >&2
+  exit 1
+fi
+grep -Fq 'store is fenced for checkpoint or investigation' "$evidence/mismatch-normalizer.log"
+
+sudo python3 - "$evidence" "$mismatch_target" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+evidence, target = map(Path, sys.argv[1:])
+healthy = json.loads((evidence / "manifest.json").read_bytes())
+captured = json.loads((evidence / "mismatch-manifest.json").read_bytes())
+restored = json.loads((evidence / "mismatch-investigation.json").read_bytes())
+assert captured["binding"]["Spool"] == dict(healthy["binding"]["Spool"], Mismatch=True)
+assert restored["binding"] == captured["binding"]["Spool"]
+assert restored["mode"] == "investigation-only"
+assert captured["logical"] == healthy["logical"]
+with (target / "telemetry.db").open("rb") as spool:
+    assert hashlib.file_digest(spool, "sha256").hexdigest() == captured["files"]["telemetry.db"]["sha256"]
+print(f'Mismatch preserved for {restored["binding"]["Endpoint"]} and {restored["binding"]["TableUUID"]}')
+PY
