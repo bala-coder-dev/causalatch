@@ -45,7 +45,7 @@ func newReceiver(store Store, spool *Spool, logger *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/traces", r.export)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, req *http.Request) {
 		if spool != nil {
-			if binding, err := spool.destination(); err != nil || binding == "" {
+			if binding, err := spool.destination(); err != nil || binding == "" || spool.mismatch.Load() {
 				http.Error(w, "spool unavailable", 503)
 				return
 			}

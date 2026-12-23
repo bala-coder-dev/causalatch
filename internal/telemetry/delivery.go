@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,20 +16,32 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var errPermanentPayload = errors.New("ClickHouse permanently rejected filtered payload")
+var (
+	errPermanentPayload       = errors.New("ClickHouse permanently rejected filtered payload")
+	errDestinationUnavailable = errors.New("durable telemetry destination temporarily unavailable")
+)
 
 // PrepareDelivery binds a new spool to an empty table. A bound spool can
-// reopen without ClickHouse, but every delivery checks the table UUID.
+// reopen during temporary outages unless a known mismatch remains unresolved.
 func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 	binding, err := s.destination()
 	if err != nil {
 		return err
 	}
 	if binding != "" {
-		if !strings.HasPrefix(binding, dest.URL+"\n") {
-			return errors.New("telemetry spool is bound to a different endpoint")
+		endpoint, uuid, ok := strings.Cut(binding, "\n")
+		if !ok || !validTableUUID(uuid) {
+			s.mismatch.Store(true)
+			return errors.New("invalid stored telemetry destination binding")
 		}
-		return nil
+		if endpoint != dest.URL {
+			return errors.Join(errDestinationMismatch, errors.New("telemetry spool is bound to a different endpoint"), s.markDestination(ctx, true))
+		}
+		err := s.verifyDestination(ctx, dest, binding)
+		if errors.Is(err, errDestinationUnavailable) && !s.mismatch.Load() {
+			return nil
+		}
+		return err
 	}
 	identity, err := dest.tableIdentity(ctx)
 	if err != nil {
@@ -41,7 +54,21 @@ func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 	if strings.TrimSpace(result) != "0" {
 		return errors.New("a new telemetry spool requires an empty ClickHouse table")
 	}
-	return s.bind(ctx, dest.URL+"\n"+identity)
+	binding = dest.URL + "\n" + identity
+	if err := s.bind(ctx, binding); err != nil {
+		return err
+	}
+	return s.verifyDestination(ctx, dest, binding)
+}
+
+func validTableUUID(uuid string) bool {
+	if len(uuid) != 36 || uuid[8] != '-' || uuid[13] != '-' || uuid[18] != '-' || uuid[23] != '-' {
+		return false
+	}
+	compact := strings.ReplaceAll(uuid, "-", "")
+	var decoded [16]byte
+	n, err := hex.Decode(decoded[:], []byte(compact))
+	return err == nil && n == len(decoded) && decoded != [16]byte{}
 }
 
 func (dest ClickHouse) tableIdentity(ctx context.Context) (string, error) {
@@ -50,10 +77,24 @@ func (dest ClickHouse) tableIdentity(ctx context.Context) (string, error) {
 		return "", err
 	}
 	identity := strings.TrimSpace(value)
-	if len(identity) != 36 || identity == "00000000-0000-0000-0000-000000000000" {
-		return "", errors.New("durable telemetry destination has no matching table identity")
+	if identity == "" || identity == "00000000-0000-0000-0000-000000000000" {
+		return "", errDestinationMismatch
+	}
+	if !validTableUUID(identity) {
+		return "", errors.New("invalid durable telemetry table identity response")
 	}
 	return identity, nil
+}
+
+func (s *Spool) verifyDestination(ctx context.Context, dest ClickHouse, binding string) error {
+	identity, err := dest.tableIdentity(ctx)
+	if errors.Is(err, errDestinationMismatch) || (err == nil && binding != dest.URL+"\n"+identity) {
+		return errors.Join(errDestinationMismatch, s.markDestination(ctx, true))
+	}
+	if err != nil {
+		return err
+	}
+	return s.markDestination(ctx, false)
 }
 
 func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []byte, rows uint64) (string, error) {
@@ -69,7 +110,10 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 	req.SetBasicAuth(dest.User, dest.Password)
 	response, err := dest.Client.Do(req)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errDestinationUnavailable
 	}
 	defer response.Body.Close()
 	exception := response.Header.Get("X-ClickHouse-Exception-Code")
@@ -79,12 +123,19 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 		if payload != nil && (exception == "27" || exception == "53" || exception == "117") {
 			return "", errPermanentPayload
 		}
+		switch response.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+			return "", errDestinationUnavailable
+		}
 		return "", errors.New("durable telemetry destination rejected the query")
 	}
 	const responseLimit = 8192
 	result, err := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errDestinationUnavailable
 	}
 	if len(result) > responseLimit || response.Trailer.Get("X-ClickHouse-Exception-Code") != "" {
 		return "", errors.New("invalid durable telemetry response")
@@ -110,7 +161,7 @@ func (s *Spool) next() (pendingBatch, error) {
 	err := s.db.View(func(tx *bolt.Tx) error {
 		key, record := tx.Bucket(spoolPending).Cursor().First()
 		if key != nil {
-			if len(key) != 8 || len(record) <= 8 || len(record) > durableBatchBytes+8 || binary.BigEndian.Uint64(record) == 0 || binary.BigEndian.Uint64(record) > durableBatchSpans {
+			if !validBatchRecord(key, record) {
 				return errors.New("invalid durable telemetry batch")
 			}
 			batch = pendingBatch{bytes.Clone(key), bytes.Clone(record)}
@@ -153,6 +204,8 @@ func (s *Spool) finish(ctx context.Context, b pendingBatch, quarantine bool) err
 // sends the same bytes; the ledger is never removed by delivery.
 func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logger) {
 	const initialBackoff = 250 * time.Millisecond
+	idleProbe := time.NewTicker(5 * time.Second)
+	defer idleProbe.Stop()
 	backoff := initialBackoff
 	for ctx.Err() == nil {
 		batch, err := s.next()
@@ -162,9 +215,14 @@ func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logge
 				return
 			case <-s.notify:
 				continue
+			case <-idleProbe.C:
+				var binding string
+				binding, err = s.destination()
+				if err == nil {
+					err = s.verifyDestination(ctx, dest, binding)
+				}
 			}
-		}
-		if err == nil {
+		} else if err == nil {
 			err = s.deliverBatch(ctx, dest, batch, logger)
 		}
 		if err == nil {
@@ -174,7 +232,11 @@ func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logge
 		if ctx.Err() != nil {
 			return
 		}
-		logger.Warn("durable telemetry delivery retry", "reason", "destination or spool unavailable")
+		reason := "destination or spool unavailable"
+		if errors.Is(err, errDestinationMismatch) {
+			reason = "destination identity changed; admission blocked"
+		}
+		logger.Warn("durable telemetry delivery retry", "reason", reason)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -191,12 +253,8 @@ func (s *Spool) deliverBatch(ctx context.Context, dest ClickHouse, batch pending
 	if err != nil {
 		return err
 	}
-	identity, err := dest.tableIdentity(ctx)
-	if err != nil {
+	if err := s.verifyDestination(ctx, dest, binding); err != nil {
 		return err
-	}
-	if binding != dest.URL+"\n"+identity {
-		return errors.New("durable telemetry destination identity changed")
 	}
 	_, err = dest.deliveryQuery(ctx, "INSERT INTO causalatch.spans FORMAT JSONEachRow", batch.payload(), batch.spanCount())
 	quarantine := errors.Is(err, errPermanentPayload)

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,13 +11,115 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestDurableDestinationMismatchSurvivesOutage(t *testing.T) {
+	const original = "e0239fcf-51eb-4bf4-8f5f-4361171881ee"
+	const replacement = "e0239fcf-51eb-4bf4-8f5f-4361171881ef"
+	var scenario atomic.Int32
+	var inserts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch query := r.URL.Query().Get("query"); {
+		case strings.HasPrefix(query, "INSERT"):
+			inserts.Add(1)
+		case strings.HasPrefix(query, "SELECT count()"):
+			_, _ = io.WriteString(w, "0\n")
+		default:
+			switch scenario.Load() {
+			case 0:
+				_, _ = io.WriteString(w, original+"\n")
+			case 1:
+				w.WriteHeader(503)
+			case 2:
+				_, _ = io.WriteString(w, replacement+"\n")
+			case 3:
+				// A successful empty metadata result proves the bound table is absent
+				// or no longer meets its required layout.
+			case 4:
+				w.WriteHeader(401)
+			}
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "telemetry.db")
+	open := func() *Spool {
+		t.Helper()
+		s, err := OpenSpool(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	dest := ClickHouse{URL: server.URL, Client: server.Client()}
+	s := open()
+	if err := s.PrepareDelivery(t.Context(), dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.admit(t.Context(), []Span{spoolTestRow(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scenario.Store(1)
+	s = open()
+	if err := s.PrepareDelivery(t.Context(), dest); err != nil {
+		t.Fatal("first outage prevented reopen", err)
+	}
+	scenario.Store(2)
+	batch, err := s.next()
+	if err != nil || batch.key == nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := s.deliverBatch(t.Context(), dest, batch, logger); !errors.Is(err, errDestinationMismatch) || inserts.Load() != 0 {
+		t.Fatal("delivery to replacement destination was attempted", err)
+	}
+	if err := s.admit(t.Context(), []Span{spoolTestRow(2)}); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("replacement destination did not block admission", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	if err := s.PrepareDelivery(t.Context(), dest); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("startup accepted a different UUID at the same URL", err)
+	}
+	for _, state := range []int32{1, 3, 4} {
+		scenario.Store(state)
+		if err := s.PrepareDelivery(t.Context(), dest); err == nil {
+			t.Fatal("startup cleared mismatch without validating the original", state)
+		}
+	}
+	scenario.Store(0)
+	if err := s.PrepareDelivery(t.Context(), dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.admit(t.Context(), []Span{spoolTestRow(2)}); err != nil {
+		t.Fatal(err)
+	}
+	wrongEndpoint := dest
+	wrongEndpoint.URL += "/other"
+	if err := s.PrepareDelivery(t.Context(), wrongEndpoint); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("startup accepted a different endpoint", err)
+	}
+	if err := s.admit(t.Context(), []Span{spoolTestRow(3)}); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("different endpoint did not block admission", err)
+	}
+}
 
 func TestDurableAdmissionCannotAcknowledgeWhileWriterBlocked(t *testing.T) {
 	s, _ := testSpool(t, durableLimits)

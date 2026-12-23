@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -19,16 +20,18 @@ const durableBatchSpans = 512
 const durableBatchBytes = 4 << 20
 
 var (
-	errSpoolConflict    = errors.New("conflicting span identity")
-	errSpoolFull        = errors.New("telemetry spool capacity reached")
-	errSpoolBatch       = errors.New("telemetry batch exceeds admission limits")
-	errSpoolUnchanged   = errors.New("telemetry already admitted")
-	spoolMeta           = []byte("telemetry_spool_v1")
-	spoolLedger         = []byte("identities")
-	spoolPending        = []byte("pending")
-	spoolQuarantine     = []byte("quarantine")
-	spoolCountsKey      = []byte("admission_counts")
-	spoolDestinationKey = []byte("destination")
+	errSpoolConflict       = errors.New("conflicting span identity")
+	errSpoolFull           = errors.New("telemetry spool capacity reached")
+	errSpoolBatch          = errors.New("telemetry batch exceeds admission limits")
+	errSpoolUnchanged      = errors.New("telemetry already admitted")
+	spoolMeta              = []byte("telemetry_spool_v1")
+	spoolLedger            = []byte("identities")
+	spoolPending           = []byte("pending")
+	spoolQuarantine        = []byte("quarantine")
+	spoolCountsKey         = []byte("admission_counts")
+	spoolDestinationKey    = []byte("destination")
+	spoolMismatchKey       = []byte("destination_mismatch")
+	errDestinationMismatch = errors.New("durable telemetry destination identity changed")
 )
 
 type spoolLimits struct{ identities, pendingSpans, pendingBytes, fileBytes uint64 }
@@ -56,10 +59,11 @@ func (c spoolCounts) put(meta *bolt.Bucket) error {
 // Spool owns a single synced bbolt file. Admission is private so callers must
 // enter through the OTLP receiver and its validator and allowlist.
 type Spool struct {
-	db     *bolt.DB
-	limits spoolLimits
-	writer chan struct{}
-	notify chan struct{}
+	db       *bolt.DB
+	limits   spoolLimits
+	writer   chan struct{}
+	notify   chan struct{}
+	mismatch atomic.Bool
 }
 
 func OpenSpool(path string) (*Spool, error) { return openSpool(path, durableLimits) }
@@ -69,6 +73,15 @@ func openSpool(path string, limits spoolLimits) (*Spool, error) {
 	if err != nil || !dir.IsDir() || (runtime.GOOS != "windows" && dir.Mode().Perm() != 0700) {
 		return nil, errors.New("telemetry spool requires a private directory with mode 0700")
 	}
+	markerPath := path + ".initialized"
+	marker, markerErr := os.Lstat(markerPath)
+	if markerErr == nil && (!marker.Mode().IsRegular() || marker.Size() != 0 ||
+		(runtime.GOOS != "windows" && marker.Mode().Perm() != 0600)) {
+		return nil, errors.New("invalid telemetry spool initialization marker")
+	}
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return nil, markerErr
+	}
 	info, err := os.Lstat(path)
 	if err == nil && (!info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600)) {
 		return nil, errors.New("telemetry spool requires a regular file with mode 0600")
@@ -77,34 +90,44 @@ func openSpool(path string, limits spoolLimits) (*Spool, error) {
 	if err != nil && !fresh {
 		return nil, err
 	}
+	if fresh && markerErr == nil {
+		return nil, errors.New("initialized telemetry spool is missing")
+	}
+	if !fresh && info.Size() == 0 {
+		return nil, errors.New("empty existing telemetry spool")
+	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
 	}
 	s := &Spool{db: db, limits: limits, writer: make(chan struct{}, 1), notify: make(chan struct{}, 1)}
-	err = db.Update(func(tx *bolt.Tx) error {
-		if tx.Bucket(spoolMeta) == nil && fresh {
+	if fresh {
+		err = db.Update(func(tx *bolt.Tx) error {
 			for _, name := range [][]byte{spoolMeta, spoolLedger, spoolPending, spoolQuarantine} {
 				if _, err := tx.CreateBucket(name); err != nil {
 					return err
 				}
 			}
 			return (spoolCounts{}).put(tx.Bucket(spoolMeta))
-		}
-		for _, name := range [][]byte{spoolMeta, spoolLedger, spoolPending, spoolQuarantine} {
-			if tx.Bucket(name) == nil {
-				return errors.New("unrecognized or incomplete telemetry spool")
-			}
-		}
-		_, err := countsFrom(tx.Bucket(spoolMeta))
-		return err
-	})
+		})
+	} else {
+		err = db.View(s.validate)
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	// A synced database commit does not make the directory entry durable.
-	// Sync on every Linux open so a killed first startup can resume safely.
+	if markerErr != nil {
+		markerFile, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			err = errors.Join(markerFile.Sync(), markerFile.Close())
+		}
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	// Sync the database and marker directory entries before serving traffic.
 	if runtime.GOOS == "linux" {
 		parent, err := os.Open(filepath.Dir(path))
 		if err == nil {
@@ -160,6 +183,34 @@ func (s *Spool) bind(ctx context.Context, binding string) error {
 	})
 }
 
+// Block admissions as soon as a mismatch is observed. Keep that observation
+// across restarts and clear it only after a positive match.
+func (s *Spool) markDestination(ctx context.Context, mismatch bool) error {
+	if !mismatch && !s.mismatch.Load() {
+		return nil
+	}
+	if mismatch {
+		s.mismatch.Store(true)
+	}
+	err := s.update(ctx, func(tx *bolt.Tx) error {
+		meta := tx.Bucket(spoolMeta)
+		if !mismatch {
+			return meta.Delete(spoolMismatchKey)
+		}
+		if meta.Get(spoolMismatchKey) != nil {
+			return errSpoolUnchanged
+		}
+		return meta.Put(spoolMismatchKey, []byte{1})
+	})
+	if errors.Is(err, errSpoolUnchanged) {
+		err = nil
+	}
+	if err == nil && !mismatch {
+		s.mismatch.Store(false)
+	}
+	return err
+}
+
 func (s *Spool) admit(ctx context.Context, rows []Span) error {
 	if len(rows) > durableBatchSpans {
 		return errSpoolBatch
@@ -183,6 +234,9 @@ func (s *Spool) admit(ctx context.Context, rows []Span) error {
 		batch = append(batch, candidate{row.TraceID + row.SpanID, encoded, sha256.Sum256(encoded)})
 	}
 	err := s.update(ctx, func(tx *bolt.Tx) error {
+		if s.mismatch.Load() {
+			return errDestinationMismatch
+		}
 		meta, ledger, pending := tx.Bucket(spoolMeta), tx.Bucket(spoolLedger), tx.Bucket(spoolPending)
 		if meta.Get(spoolDestinationKey) == nil {
 			return errors.New("telemetry spool destination is unbound")
@@ -231,6 +285,9 @@ func (s *Spool) admit(ctx context.Context, rows []Span) error {
 		record = append(record, payload.Bytes()...)
 		if err := pending.Put(key[:], record); err != nil {
 			return err
+		}
+		if s.mismatch.Load() {
+			return errDestinationMismatch
 		}
 		return counts.put(meta)
 	})
