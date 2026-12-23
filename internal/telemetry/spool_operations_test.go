@@ -61,13 +61,28 @@ func TestDurableLedgerGrowth(t *testing.T) {
 	if err := s.admit(t.Context(), []Span{{TraceID: "00000000000000000000000000000001", SpanID: "0000000000000002"}}); err != errSpoolFull {
 		t.Fatal("new admission beyond hard capacity", err)
 	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenStart := time.Now()
+	reopened, err := OpenSpool(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := observedCounts(t, reopened); got != (spoolCounts{identities: 1_000_000}) {
+		t.Fatal(got)
+	}
+	t.Logf("validated reopen with 1000000 identities elapsed=%s", time.Since(reopenStart).Round(time.Millisecond))
 }
 
 // The hypervisor controls the power cut from outside the guest after reading
 // the serial receipt. There is no guest shutdown or post-admission sync.
 func TestDurableGuestPowerLoss(t *testing.T) {
 	stage := os.Getenv("CAUSALATCH_GUEST_STAGE")
-	if stage == "" {
+	switch stage {
+	case "before", "after", "recover-before", "recover-after":
+	default:
 		t.Skip("requires the disposable host-crash VM")
 	}
 	path := filepath.Join("/disk", "spool", "telemetry.db")

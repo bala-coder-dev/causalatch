@@ -31,7 +31,7 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if os.Getenv("CAUSALATCH_DURABLE_INTEGRATION") != "1" {
 		t.Skip("requires disposable compose.durable.yaml stack")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	docker := func(args ...string) string {
 		t.Helper()
@@ -220,4 +220,52 @@ func TestDurableComposeRecovery(t *testing.T) {
 	queryEventually("SELECT count() FROM causalatch.spans"+where, "6")
 	queryEventually("SELECT count() FROM causalatch.spans FINAL"+where, "3")
 	t.Log("pinned HTTP/gRPC acknowledgements, outage, forced container exits, writer isolation and three recovered FINAL rows verified")
+
+	sql("CREATE TABLE causalatch.spans_replacement AS causalatch.spans")
+	defer sql("DROP TABLE causalatch.spans_replacement SYNC")
+	sql("EXCHANGE TABLES causalatch.spans AND causalatch.spans_replacement")
+	restore := true
+	defer func() {
+		if restore {
+			sql("EXCHANGE TABLES causalatch.spans AND causalatch.spans_replacement")
+		}
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if logs := docker("logs", "--tail", "20", normalizer); strings.Contains(logs, "destination identity changed; admission blocked") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle worker did not identify the replacement ClickHouse table")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if code, err := httpPost(first); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("live receiver accepted admission after detecting a replacement: %d %v", code, err)
+	}
+	docker("restart", normalizer)
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		if logs := docker("logs", "--tail", "20", normalizer); strings.Contains(logs, `"msg":"normalizer exited","error":"durable telemetry destination identity changed"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("normalizer started with a positively identified UUID mismatch")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	sql("EXCHANGE TABLES causalatch.spans AND causalatch.spans_replacement")
+	restore = false
+	if got := sql("SELECT count() FROM causalatch.spans_replacement"); got != "0" {
+		t.Fatal("replacement received queued evidence", got)
+	}
+	docker("start", normalizer)
+	for ctx.Err() == nil {
+		if code, err := httpPost(first); code == http.StatusOK && err == nil {
+			t.Log("real ClickHouse table replacement blocked live admission and startup; original table restored the retry")
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatal("normalizer did not recover after restoring the original destination")
 }

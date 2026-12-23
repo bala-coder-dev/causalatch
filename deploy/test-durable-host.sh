@@ -21,17 +21,21 @@ $bb mount -t sysfs sysfs /sys
 $bb modprobe virtio_pci
 $bb modprobe virtio_blk
 $bb modprobe ext4
-$bb mount -t ext4 /dev/vda /disk
-if [ ! -d /disk/spool ]; then
-    $bb mkdir -m 700 /disk/spool
-    $bb sync
-fi
+$bb modprobe quota_v2
 for arg in $($bb cat /proc/cmdline); do
     case "$arg" in
         stage=*) export CAUSALATCH_GUEST_STAGE="${arg#stage=}" ;;
     esac
 done
-/spool-test -test.v -test.run='^TestDurableGuestPowerLoss$'
+case "$CAUSALATCH_GUEST_STAGE" in
+    quota) $bb mount -t ext4 -o usrquota /dev/vda /disk ;;
+    *) $bb mount -t ext4 /dev/vda /disk ;;
+esac
+if [ ! -d /disk/spool ]; then
+    $bb mkdir -m 700 /disk/spool
+    $bb sync
+fi
+/spool-test -test.v -test.run='^TestDurable(GuestPowerLoss|DedicatedFilesystemQuota)$'
 $bb poweroff -f
 EOF
 chmod 0755 "$work/root/init"
@@ -65,10 +69,17 @@ boot() {
     return 1
 }
 
-for stage in before after; do
-    disk="$work/$stage.img"
-    truncate -s 128M "$disk"
-    mkfs.ext4 -q -F "$disk"
-    boot "$stage" "$disk" "CAUSALATCH_GUEST_CUT_$stage"
-    boot "recover-$stage" "$disk" "CAUSALATCH_GUEST_OK_recover-$stage"
-done
+if [ "${1:-}" != quota ]; then
+    for stage in before after; do
+        disk="$work/$stage.img"
+        truncate -s 128M "$disk"
+        mkfs.ext4 -q -F "$disk"
+        boot "$stage" "$disk" "CAUSALATCH_GUEST_CUT_$stage"
+        boot "recover-$stage" "$disk" "CAUSALATCH_GUEST_OK_recover-$stage"
+    done
+fi
+disk="$work/quota.img"
+truncate -s 128M "$disk"
+mkfs.ext4 -q -F -O quota -E quotatype=usrquota "$disk"
+boot quota "$disk" CAUSALATCH_GUEST_OK_quota
+grep 'kernel EDQUOT confirmed' "$work/quota.log"

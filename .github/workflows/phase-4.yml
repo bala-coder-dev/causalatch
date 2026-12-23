@@ -117,14 +117,14 @@ jobs:
         run: |
           docker run --rm --mount "type=bind,source=$PWD/deploy/collector-durable.yaml,target=/cfg.yaml,readonly" otel/opentelemetry-collector-contrib:0.144.0 validate --config=/cfg.yaml
           docker compose -f compose.durable.yaml up -d --build --wait --wait-timeout 120
-          go test -race -count=1 -v ./internal/telemetry -run '^TestDurable(ComposeRecovery|ProcessCrash|DeliveryUncertainAcknowledgement|Admission.*)$'
+          go test -race -count=1 -v ./internal/telemetry -run '^TestDurable(ComposeRecovery|ProcessCrash|DeliveryUncertainAcknowledgement|DestinationMismatchSurvivesOutage|Admission.*|Spool.*)$'
       - name: Collect durable service diagnostics
         if: failure() && steps.durable.outcome == 'success'
         run: docker compose -f compose.durable.yaml logs --no-color --tail 50
       - name: Stop disposable durable stack
         if: always() && steps.durable.outcome == 'success'
         run: docker compose -f compose.durable.yaml down --volumes
-      - name: Hard power cut and recovery in Linux guests
+      - name: Verify Linux guest power cuts and dedicated filesystem quota
         run: |
           docker run --rm --mount "type=bind,source=$PWD,target=/src,readonly" -w /src golang:1.27.5-alpine sh deploy/test-durable-host.sh
       - name: Measure growth through one million identities
