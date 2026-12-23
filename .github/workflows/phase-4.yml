@@ -131,3 +131,24 @@ jobs:
         env:
           CAUSALATCH_LEDGER_BENCH: '1'
         run: go test -count=1 -v ./internal/telemetry -run '^TestDurableLedgerGrowth$'
+
+  qualification:
+    if: github.ref_name == 'phase-9/production-readiness' || github.head_ref == 'phase-9/production-readiness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Run all paired full-scale qualification trials
+        run: python3 deploy/qualify_phase9.py --trials 3 --out "$RUNNER_TEMP/phase9-qualification"
+      - name: Preserve every qualification trial
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase9-qualification
+          path: ${{ runner.temp }}/phase9-qualification
+          if-no-files-found: error

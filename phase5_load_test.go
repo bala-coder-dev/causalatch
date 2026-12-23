@@ -59,7 +59,9 @@ func TestPhase5LivePerformance(t *testing.T) {
 	for _, size := range sizes {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			traceID := make([]byte, 16)
-			if _, err := rand.Read(traceID); err != nil {
+			if qualificationMode() {
+				copy(traceID, qualificationTrace("phase5"))
+			} else if _, err := rand.Read(traceID); err != nil {
 				t.Fatal(err)
 			}
 			run := hex.EncodeToString(traceID)
@@ -97,12 +99,22 @@ func TestPhase5LivePerformance(t *testing.T) {
 			t.Logf("clickhouse_evidence_read_ms=%.2f", milliseconds(time.Since(began)))
 			samples := make([]time.Duration, 0, 30)
 			var responseBytes int64
+			var statusCodes [600]int
+			requestStart := time.Now()
+			requestEnd := requestStart
+			if qualificationMode() {
+				defer func() {
+					qualificationRequests(t, "phase5-detail", samples, requestEnd.Sub(requestStart), statusCodes)
+				}()
+			}
 			for range 30 {
 				status, duration, length := perfGET(t, ctx, client, endpoint)
+				requestEnd = time.Now()
+				statusCodes[status]++
+				samples = append(samples, duration)
 				if status != 200 {
 					t.Fatalf("expected status 200, got %d", status)
 				}
-				samples = append(samples, duration)
 				responseBytes = length
 			}
 			status, timeline, _ := perfGET(t, ctx, client, endpoint+"/timeline")
@@ -132,6 +144,9 @@ func perfIngest(t *testing.T, ctx context.Context, client *http.Client, traceID 
 	value := &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: runID}}
 	attributes := []*common.KeyValue{{Key: "causalatch.run_id", Value: value}}
 	at := uint64(time.Now().UnixNano())
+	if qualificationMode() {
+		at = 1_760_000_000_000_000_000
+	}
 	var visibility []time.Duration
 	// Wait for each window before submitting another. The Collector exports in
 	// batches of 128 and has a 64-entry in-memory queue.

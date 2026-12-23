@@ -55,6 +55,9 @@ func TestPhase7LivePolling(t *testing.T) {
 	}
 	for _, size := range sizes {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			if qualificationMode() {
+				defer collectLoadResources(t)()
+			}
 			// Both binaries read exactly the same persisted rows. Use only the perf volume.
 			run := fmt.Sprintf("7a7d%028x", size)
 			count := perfNumber(t, ctx, client, "SELECT count() FROM causalatch.spans FINAL WHERE trace_id={id:String}", run)
@@ -157,36 +160,50 @@ func measurePolls(t *testing.T, ctx context.Context, client *http.Client, endpoi
 	t.Helper()
 	type result struct {
 		duration time.Duration
+		status   int
 		err      error
 	}
 	batch := make(chan result, parallel)
 	var peak uint64
 	samples := make([]time.Duration, 0, 32)
+	var statuses [600]int
+	if qualificationMode() {
+		start := time.Now()
+		defer func() {
+			qualificationRequests(t, fmt.Sprintf("phase7-poll-%d", parallel), samples, time.Since(start), statuses)
+		}()
+	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for len(samples) < cap(samples) {
 		for range parallel {
 			go func() {
 				start := time.Now()
+				var status int
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 				if err == nil {
 					req.Header.Set("If-None-Match", etag)
 					var res *http.Response
 					res, err = client.Do(req)
 					if err == nil {
-						res.Body.Close()
+						status = res.StatusCode
 						if res.StatusCode != http.StatusNotModified || res.Header.Get("ETag") != etag {
 							err = fmt.Errorf("unexpected poll response %d", res.StatusCode)
+							if qualificationMode() {
+								err = qualificationPollFailure(res, etag)
+							}
 						}
+						res.Body.Close()
 					}
 				}
-				batch <- result{time.Since(start), err}
+				batch <- result{time.Since(start), status, err}
 			}()
 		}
 		var firstErr error
 		for received := 0; received < parallel; {
 			select {
 			case sample := <-batch:
+				statuses[sample.status]++
 				if firstErr == nil {
 					firstErr = sample.err
 				}

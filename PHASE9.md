@@ -79,3 +79,11 @@ The ledger measurement ran with Go 1.27.5 on Linux/amd64 in Docker Desktop on an
 | 1,000,000 | 202,170,368 | 201,744,384 | 19.595 s |
 
 At one million identities the test retried an existing identity successfully and confirmed that the next new identity was rejected. The current workload leaves capacity for pending deliveries. Other identity orders and payload sizes can change file utilization.
+
+## Full-scale final qualification
+
+Run `python3 deploy/qualify_phase9.py --trials 5 --out data/phase9-qualification` from a clean candidate checkout with Docker Compose and Go on the PATH. The output directory must be new. The runner exports the accepted baseline and the candidate SHA, applies the same test-only harness to both exports, and alternates revision order. Each paired trial compares the same seeded OTLP rows, polling concurrency, and restart injection. Each side starts from a separate disposable ClickHouse volume. The three workloads run in a fixed order within each trial.
+
+The runner records Go test events, fixture and image metadata, service logs, container state, and available ClickHouse exception records for each workload. Its report includes the configured concurrency, request percentiles and throughput, observed status codes, and sampled resource use. The restart scenario records phase durations and evidence recovery checks. Its individual stage durations do not serve as population latency percentiles. Docker resource values are sampled peaks.
+
+The qualification workflow runs three paired trials. It retains results for every planned workload and evaluates the job using every trial status. A failing assertion stays a failure even when the next planned trial passes. The acceptance thresholds in the historical tests still apply.

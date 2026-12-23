@@ -148,6 +148,9 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	if qualificationMode() {
+		defer collectLoadResources(t)()
+	}
 	const name = "causalatch-perf-clickhouse-1"
 	docker := func(args ...string) string {
 		t.Helper()
@@ -173,6 +176,9 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 	run, err := newRunID()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if qualificationMode() {
+		run = hex.EncodeToString(qualificationTrace("phase8"))
 	}
 	path := filepath.Join(t.TempDir(), "restart.db")
 	seedPhase8Runtime(t, path, run)
@@ -206,6 +212,7 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 	inject.Store(true)
 	result := make(chan phase8Reply, 1)
 	requestErr := make(chan error, 1)
+	injectionStart := time.Now()
 	go func() {
 		res, err := fetchPhase8(ctx, server.Client(), endpoint, warm.tag)
 		result <- res
@@ -220,9 +227,17 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	if qualificationMode() {
+		t.Logf("qualification_stage=query_visible elapsed_ms=%.2f", milliseconds(time.Since(injectionStart)))
+	}
 	stopped = true
+	stopStart := time.Now()
 	docker("stop", "--time", "0", name)
 	interrupted, err := <-result, <-requestErr
+	if qualificationMode() {
+		t.Logf("qualification_stage=interrupted_poll elapsed_ms=%.2f since_stop_ms=%.2f status=%d etag_present=%t error=%v",
+			milliseconds(time.Since(injectionStart)), milliseconds(time.Since(stopStart)), interrupted.status, interrupted.tag != "", err)
+	}
 	if err != nil || interrupted.status != 200 || interrupted.tag != "" {
 		t.Fatalf("interrupted query returned %d, ETag %q, error %v", interrupted.status, interrupted.tag, err)
 	}
@@ -231,6 +246,7 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 		t.Fatal("interrupted ClickHouse read appeared complete")
 	}
 	assertPhase8Mutation(t, view, "COMMITTED")
+	recoveryStart := time.Now()
 	docker("start", name)
 	stopped = false
 	for storage.Ping(ctx) != nil {
@@ -242,6 +258,10 @@ func TestPhase8LiveRestartDuringRead(t *testing.T) {
 	}
 	getPhase8(t, server.Client(), endpoint, warm.tag, 304)
 	after := getPhase8(t, server.Client(), endpoint, "", 200)
+	if qualificationMode() {
+		t.Logf("qualification_stage=recovered elapsed_ms=%.2f same_etag=%t same_body=%t", milliseconds(time.Since(recoveryStart)),
+			after.tag == warm.tag, string(after.body) == string(warm.body))
+	}
 	if after.tag != warm.tag || string(after.body) != string(warm.body) {
 		t.Fatal("recovering the database changed the saved evidence")
 	}
