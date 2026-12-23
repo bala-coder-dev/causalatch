@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,17 +20,22 @@ const reconcileRequest = "write-request"
 
 func reconciliationFixture(t testing.TB, verified bool, terminal string) (*bolt.DB, string) {
 	t.Helper()
+	return reconciliationFixtureForRun(t, reconcileRun, verified, terminal)
+}
+
+func reconciliationFixtureForRun(t testing.TB, run string, verified bool, terminal string) (*bolt.DB, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "runtime.db")
 	db, err := openStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := runIncident(t.Context(), db, reconcileRun, time.Minute, instantClock()); err != nil {
+	if err := runIncident(t.Context(), db, run, time.Minute, instantClock()); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(recordsBucket).Bucket([]byte(reconcileRun))
+		b := tx.Bucket(recordsBucket).Bucket([]byte(run))
 		if !verified {
 			if err := b.Delete([]byte(replay.VerificationRecordID)); err != nil {
 				return err
@@ -195,4 +202,58 @@ func TestReconciliationConcurrentAttempts(t *testing.T) {
 	if !reflect.DeepEqual(after, before) {
 		t.Fatal("concurrent repair modified original evidence")
 	}
+}
+
+func TestReconciliationPreservesReplayBudgets(t *testing.T) {
+	for _, budget := range []string{"records", "bytes", "dependencies"} {
+		t.Run(budget, func(t *testing.T) {
+			db, _ := reconciliationFixture(t, false, "")
+			alterReconciliationFixture(t, db, func(tx *bolt.Tx, bucket *bolt.Bucket) error {
+				switch budget {
+				case "records":
+					return fillReconciliationRun(tx, bucket, replay.MaxEvidence)
+				case "bytes":
+					row := Record{Run: reconcileRun, ID: "fill", Kind: "operation.finished"}
+					base, err := json.Marshal(row)
+					if err != nil {
+						return err
+					}
+					remaining := runtimeEvidenceBytes - len(base)
+					if err := bucket.ForEach(func(_, raw []byte) error { remaining -= len(raw); return nil }); err != nil {
+						return err
+					}
+					row.Label = strings.Repeat("x", remaining)
+					return putRecord(tx, row)
+				default:
+					waits := make([]string, replay.MaxDependencies+1)
+					for i := range waits {
+						waits[i] = "lookup-1"
+					}
+					return putRecord(tx, Record{Run: reconcileRun, ID: "fill", Kind: "operation.finished", WaitFor: waits})
+				}
+			})
+			result, err := reconcileMutation(t.Context(), db, reconcileRun, reconcileRequest, time.Now)
+			if err != nil || result.Status != reconciliationUnknown || result.Reason != "evidence_capacity" {
+				t.Fatalf("reconciliation must leave space for replay: %+v %v", result, err)
+			}
+			if err := db.View(func(tx *bolt.Tx) error {
+				if tx.Bucket(recordsBucket).Bucket([]byte(reconcileRun)).Get([]byte(replay.VerificationRecordID)) != nil {
+					t.Fatal("reconciliation exceeded evidence budget")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func fillReconciliationRun(tx *bolt.Tx, bucket *bolt.Bucket, count int) error {
+	for i := bucket.Stats().KeyN; i < count; i++ {
+		row := Record{Run: reconcileRun, ID: fmt.Sprintf("fixture-%06d", i), Kind: "operation.finished", Sequence: i + 100}
+		if err := putRecord(tx, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }

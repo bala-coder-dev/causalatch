@@ -15,6 +15,8 @@ import (
 // during simulation. A request may receive a storage timeout while a run writes.
 type incidentReader struct{ path string }
 
+const runtimeEvidenceBytes = 8 << 20
+
 func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -53,7 +55,7 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 	var result replay.RuntimeEvidence
 	err := r.view(ctx, func(tx *bolt.Tx) error {
 		var err error
-		result, err = readRuntimeEvidence(ctx, tx, run)
+		result, err = readRuntimeEvidence(ctx, tx, run, nil)
 		return err
 	})
 	if err != nil {
@@ -62,7 +64,7 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 	return result, nil
 }
 
-func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string) (result replay.RuntimeEvidence, err error) {
+func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string, remainingBytes *int) (result replay.RuntimeEvidence, err error) {
 	records := tx.Bucket(recordsBucket)
 	if records == nil {
 		return result, replay.ErrNotFound
@@ -80,7 +82,7 @@ func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string) (result r
 	if conflicts := tx.Bucket(conflictsBucket); conflicts != nil {
 		result.Conflict = conflicts.Get([]byte(run)) != nil
 	}
-	remaining := 8 << 20
+	remaining := runtimeEvidenceBytes
 	err = bucket.ForEach(func(key, data []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -107,6 +109,9 @@ func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string) (result r
 		})
 		return nil
 	})
+	if remainingBytes != nil {
+		*remainingBytes = remaining
+	}
 	return result, err
 }
 

@@ -87,7 +87,7 @@ jobs:
           CAUSALATCH_PERF: '1'
           CAUSALATCH_PERF_SMOKE: '1'
           CAUSALATCH_PERF_RESTART: '1'
-        run: go test -race -count=1 -v . -run '^TestPhase(5(LivePerformance|DatabaseRestart)|6LiveAPI|7Live(Polling|ValidatorWithDuplicateAndReplacement)|8Live(CrossStoreViews|RestartDuringRead))$'
+        run: go test -race -count=1 -v . -run '^Test(Phase(5(LivePerformance|DatabaseRestart)|6LiveAPI|7Live(Polling|ValidatorWithDuplicateAndReplacement)|8Live(CrossStoreViews|RestartDuringRead))|ReconciliationLiveClickHouseOutage)$'
       - name: Collect perf service diagnostics
         if: failure()
         run: docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml logs --no-color --tail 50

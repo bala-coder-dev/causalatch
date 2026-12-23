@@ -17,6 +17,11 @@ import (
 )
 
 func execute() (result error) {
+	if len(os.Args) > 1 && os.Args[1] == "reconcile" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runReconciliationCommand(ctx, os.Args[2:], os.Stdout, os.Stderr)
+	}
 	mode := flag.String("deadline", "normal", "demo deadline: normal or tight")
 	path := flag.String("db", filepath.Join("data", "causalatch.db"), "local evidence database")
 	scenario := flag.String("scenario", "success", "success, exhausted, tool-error or commit-error")
