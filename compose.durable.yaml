@@ -1,0 +1,76 @@
+name: causalatch-durable
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8.15.35
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./deploy/001-spans.sql:/docker-entrypoint-initdb.d/001-spans.sql:ro
+      - ./deploy/002-durable.sql:/docker-entrypoint-initdb.d/002-durable.sql:ro
+      - ${CAUSALATCH_DURABLE_USERS_FILE:?set CAUSALATCH_DURABLE_USERS_FILE}:/etc/clickhouse-server/users.d/durable.xml:ro
+    networks: [storage]
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1 FROM causalatch.spans LIMIT 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    mem_limit: 2g
+    restart: unless-stopped
+
+  normalizer:
+    build: .
+    environment:
+      CLICKHOUSE_URL: http://clickhouse:8123/
+      CLICKHOUSE_USER: spool_writer
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/spool_writer
+      NORMALIZER_ADDR: 0.0.0.0:8080
+      CAUSALATCH_TELEMETRY_SPOOL: /spool/telemetry.db
+    secrets: [spool_writer]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - telemetry-spool:/spool
+    networks: [ingest, storage]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    read_only: true
+    ulimits:
+      core: {soft: 0, hard: 0}
+    mem_limit: 256m
+    restart: unless-stopped
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.144.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./deploy/collector-durable.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "127.0.0.1:24317:4317"
+      - "127.0.0.1:24318:4318"
+    healthcheck:
+      disable: true
+    depends_on:
+      normalizer:
+        condition: service_healthy
+    networks: [ingest]
+    read_only: true
+    ulimits:
+      core: {soft: 0, hard: 0}
+    mem_limit: 256m
+    restart: unless-stopped
+
+secrets:
+  spool_writer:
+    file: ${CAUSALATCH_DURABLE_PASSWORD_FILE:?set CAUSALATCH_DURABLE_PASSWORD_FILE}
+volumes:
+  clickhouse-data:
+  telemetry-spool:
+networks:
+  ingest:
+  storage:
+    internal: true

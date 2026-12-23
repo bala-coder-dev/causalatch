@@ -65,7 +65,7 @@ type Spool struct {
 func OpenSpool(path string) (*Spool, error) { return openSpool(path, durableLimits) }
 
 func openSpool(path string, limits spoolLimits) (*Spool, error) {
-	dir, err := os.Stat(filepath.Dir(path))
+	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil || !dir.IsDir() || (runtime.GOOS != "windows" && dir.Mode().Perm() != 0700) {
 		return nil, errors.New("telemetry spool requires a private directory with mode 0700")
 	}
@@ -102,6 +102,18 @@ func openSpool(path string, limits spoolLimits) (*Spool, error) {
 	if err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	// A synced database commit does not make the directory entry durable.
+	// Sync on every Linux open so a killed first startup can resume safely.
+	if runtime.GOOS == "linux" {
+		parent, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			err = errors.Join(parent.Sync(), parent.Close())
+		}
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }

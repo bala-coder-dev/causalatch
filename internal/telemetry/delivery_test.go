@@ -1,0 +1,227 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestDurableAdmissionCannotAcknowledgeWhileWriterBlocked(t *testing.T) {
+	s, _ := testSpool(t, durableLimits)
+	request, _ := pair(t)
+	body, err := proto.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewDurableReceiver(s, logger)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	s.writer <- struct{}{}
+	r := httptest.NewRequest("POST", "/v1/traces", bytes.NewReader(body)).WithContext(ctx)
+	r.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	<-s.writer
+	if w.Code != 503 || observedCounts(t, s).identities != 0 {
+		t.Fatal("timed-out writer acknowledged evidence", w.Code)
+	}
+}
+
+func TestDurableDeliveryUncertainAcknowledgement(t *testing.T) {
+	const uuid = "e0239fcf-51eb-4bf4-8f5f-4361171881ee"
+	var mu sync.Mutex
+	var inserts [][]byte
+	reject := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch q := r.URL.Query().Get("query"); {
+		case bytes.HasPrefix([]byte(q), []byte("SELECT toString(uuid)")):
+			_, _ = io.WriteString(w, uuid+"\n")
+		case bytes.HasPrefix([]byte(q), []byte("SELECT count()")):
+			_, _ = io.WriteString(w, "0\n")
+		default:
+			body, _ := io.ReadAll(r.Body)
+			inserts = append(inserts, body)
+			switch {
+			case reject:
+				w.Header().Set("X-ClickHouse-Exception-Code", "27")
+				w.WriteHeader(400)
+			case len(inserts) == 1:
+				// A truncated response leaves the insert outcome uncertain.
+				w.Header().Set("Content-Length", "12")
+				w.WriteHeader(200)
+				_, _ = io.WriteString(w, "partial")
+			default:
+				w.Header().Set("X-ClickHouse-Summary", `{"written_rows":"1"}`)
+			}
+		}
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSpool(filepath.Join(dir, "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dest := ClickHouse{URL: server.URL, Client: server.Client()}
+	if err := s.PrepareDelivery(t.Context(), dest); err != nil {
+		t.Fatal(err)
+	}
+	row := Span{TraceID: "trace", SpanID: "one", End: 1}
+	if err := s.admit(t.Context(), []Span{row}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := s.deliverBatch(t.Context(), dest, batch, logger); err == nil || observedCounts(t, s).pendingSpans != 1 {
+		t.Fatal("partial response was accepted")
+	}
+	if err := s.deliverBatch(t.Context(), dest, batch, logger); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	identical := len(inserts) == 2 && bytes.Equal(inserts[0], inserts[1])
+	reject = true
+	mu.Unlock()
+	if got := observedCounts(t, s); got.identities != 1 || got.pendingSpans != 0 || !identical {
+		t.Fatal("retry changed evidence", got)
+	}
+	row.SpanID = "two"
+	if err := s.admit(t.Context(), []Span{row}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err = s.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.deliverBatch(t.Context(), dest, batch, logger); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(spoolPending).Get(batch.key) != nil || !bytes.Equal(tx.Bucket(spoolQuarantine).Get(batch.key), batch.record) {
+			t.Fatal("definitive error did not preserve evidence in quarantine")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := observedCounts(t, s); got.identities != 2 || got.pendingSpans != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestDurableProcessCrash(t *testing.T) {
+	if path := os.Getenv("CAUSALATCH_CRASH_SPOOL"); path != "" {
+		s, err := OpenSpool(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, _ := pair(t)
+		body, err := proto.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch os.Getenv("CAUSALATCH_CRASH_STAGE") {
+		case "before":
+			tx, err := s.db.Begin(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Bucket(spoolMeta).Put([]byte("uncommitted"), []byte("marker")); err != nil {
+				t.Fatal(err)
+			}
+		case "after":
+			r := httptest.NewRequest("POST", "/v1/traces", bytes.NewReader(body))
+			r.Header.Set("Content-Type", "application/x-protobuf")
+			w := httptest.NewRecorder()
+			NewDurableReceiver(s, slog.New(slog.NewTextHandler(io.Discard, nil))).ServeHTTP(w, r)
+			if w.Code != 200 {
+				t.Fatal(w.Code)
+			}
+		}
+		if err := os.WriteFile(path+".ready", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		return
+	}
+	for _, stage := range []string{"before", "after"} {
+		t.Run(stage, func(t *testing.T) {
+			s, path := testSpool(t, durableLimits)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestDurableProcessCrash$")
+			cmd.Env = append(os.Environ(), "CAUSALATCH_CRASH_SPOOL="+path, "CAUSALATCH_CRASH_STAGE="+stage)
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			})
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, err := os.Stat(path + ".ready"); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					t.Fatalf("child never reached crash point: %s", &output)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err == nil {
+				t.Fatal("child exited without the forced termination")
+			}
+			reopened, err := OpenSpool(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			want := uint64(0)
+			if stage == "after" {
+				want = 2
+			}
+			if got := observedCounts(t, reopened); got.identities != want || got.pendingSpans != want {
+				t.Fatal(got)
+			}
+			if err := reopened.db.View(func(tx *bolt.Tx) error {
+				if tx.Bucket(spoolMeta).Get([]byte("uncommitted")) != nil {
+					t.Fatal("uncommitted state survived")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
