@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,7 +21,9 @@ import (
 	collect "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	otlp "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -57,8 +63,19 @@ func TestDurableComposeRecovery(t *testing.T) {
 			t.Fatalf("%s has published ports: %s", container, got)
 		}
 	}
-	if got := sql("SHOW GRANTS FOR spool_writer"); !strings.Contains(got, "GRANT SELECT, INSERT ON causalatch.spans") || strings.Contains(got, "GRANT OPTION") {
-		t.Fatal(got)
+	for _, container := range []string{normalizer, collector} {
+		format := "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.ReadonlyRootfs}}{{range .HostConfig.Ulimits}} {{.Name}}:{{.Soft}}:{{.Hard}}{{end}}"
+		if got := docker("inspect", "-f", format, container); got != "268435456 268435456 true core:0:0" {
+			t.Fatal("unexpected ingestion resource controls", container, got)
+		}
+	}
+	if got := docker("inspect", "-f", "{{len .NetworkSettings.Networks}}", collector); got != "1" {
+		t.Fatal("collector unexpectedly reaches more than the ingest network")
+	}
+	grants := strings.Split(strings.ReplaceAll(sql("SHOW GRANTS FOR spool_writer"), "\r", ""), "\n")
+	slices.Sort(grants)
+	if !slices.Equal(grants, []string{"GRANT SELECT ON system.tables TO spool_writer", "GRANT SELECT, INSERT ON causalatch.spans TO spool_writer"}) {
+		t.Fatal(grants)
 	}
 	if got := sql("SHOW GRANTS FOR spool_reader"); got != "GRANT SELECT ON causalatch.spans TO spool_reader" {
 		t.Fatal(got)
@@ -69,6 +86,30 @@ func TestDurableComposeRecovery(t *testing.T) {
 	// The bootstrap admin is usable through local docker exec only.
 	if got := docker("exec", normalizer, "sh", "-c", "wget -S -O /dev/null 'http://clickhouse:8123/?query=SELECT%20currentUser()' 2>&1 || true"); !strings.Contains(got, "403") && !strings.Contains(got, "401") {
 		t.Fatal("unauthenticated network request was not rejected", got)
+	}
+	if secretFile := os.Getenv("CAUSALATCH_DURABLE_READER_FILE"); secretFile != "" {
+		password, err := os.ReadFile(secretFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queryAsReader := func(method, query string) string {
+			t.Helper()
+			header := base64.StdEncoding.EncodeToString([]byte("spool_reader:" + strings.TrimSpace(string(password))))
+			cmd := exec.CommandContext(ctx, "docker", "exec", "-i", normalizer, "nc", "-w", "3", "clickhouse", "8123")
+			request := fmt.Sprintf("%s /?query=%s HTTP/1.1\r\nHost: clickhouse\r\nAuthorization: Basic %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", method, url.QueryEscape(query), header)
+			cmd.Stdin = strings.NewReader(request)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("reader permission probe failed: %v", err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+		if got := queryAsReader("GET", "SELECT currentUser()"); !strings.Contains(got, "200 OK") || !strings.Contains(got, "spool_reader") {
+			t.Fatal("reader probe did not authenticate")
+		}
+		if got := queryAsReader("POST", "INSERT INTO causalatch.spans SELECT * FROM causalatch.spans LIMIT 0"); !strings.Contains(got, "X-ClickHouse-Exception-Code: 497") {
+			t.Fatal("reader INSERT permission was not denied")
+		}
 	}
 	if got := sql("SELECT create_table_query FROM system.tables WHERE database='causalatch' AND name='spans'"); !strings.Contains(got, "fsync_after_insert = 1") || !strings.Contains(got, "fsync_part_directory = 1") {
 		t.Fatal("durable insert settings missing")
@@ -120,15 +161,18 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if got, err := grpcClient.Export(ctx, second); err != nil || got.GetPartialSuccess().GetRejectedSpans() != 0 || got.GetPartialSuccess().GetErrorMessage() != "" {
 		t.Fatalf("gRPC did not acknowledge durable admission during outage: %v %v", got, err)
 	}
-	docker("kill", normalizer)
-	if code, err := httpPost(first); err == nil && code < 400 {
-		t.Fatalf("HTTP acknowledged while admission service was down: %d", code)
+	if raw := docker("exec", normalizer, "cat", "/spool/telemetry.db"); strings.Contains(raw, marker) || !strings.Contains(raw, `"operation_name":"chat"`) {
+		t.Fatal("persistent telemetry failed its privacy canary")
 	}
-	short, end := context.WithTimeout(ctx, 3*time.Second)
+	docker("kill", normalizer)
+	if code, err := httpPost(first); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("HTTP did not report a retryable outage: %d %v", code, err)
+	}
+	short, end := context.WithTimeout(ctx, 10*time.Second)
 	_, grpcErr := grpcClient.Export(short, second)
 	end()
-	if grpcErr == nil {
-		t.Fatal("gRPC acknowledged while admission service was down")
+	if status.Code(grpcErr) != codes.Unavailable {
+		t.Fatal("gRPC did not report a retryable outage", grpcErr)
 	}
 	docker("kill", collector)
 	docker("start", normalizer)
@@ -146,15 +190,23 @@ func TestDurableComposeRecovery(t *testing.T) {
 	conflicting := conflict.ResourceSpans[0].ScopeSpans[0].Spans
 	conflicting[0].SpanId = []byte("notadded")
 	conflicting[1].EndTimeUnixNano++
-	if code, err := httpPost(conflict); err != nil || code < 400 {
-		t.Fatalf("conflict was acknowledged: %d %v", code, err)
+	if code, err := httpPost(conflict); err != nil || code != http.StatusBadRequest {
+		t.Fatalf("HTTP did not report a permanent conflict: %d %v", code, err)
 	}
-	if _, err := grpcClient.Export(ctx, conflict); err == nil {
-		t.Fatal("gRPC acknowledged conflicting evidence")
+	if _, err := grpcClient.Export(ctx, conflict); status.Code(err) != codes.InvalidArgument {
+		t.Fatal("gRPC did not report a permanent conflict", err)
 	}
 	docker("start", db)
 	where := " WHERE trace_id='" + hex.EncodeToString(traceID) + "'"
 	queryEventually("SELECT count() FROM causalatch.spans FINAL"+where, "3")
+	if got := sql("SELECT * FROM causalatch.spans FINAL" + where + " FORMAT JSONEachRow"); strings.Contains(got, marker) {
+		t.Fatal("filtered marker reached ClickHouse")
+	}
+	for _, container := range []string{normalizer, collector} {
+		if got := docker("logs", "--tail", "150", container); strings.Contains(got, marker) {
+			t.Fatal("filtered marker reached service logs")
+		}
+	}
 	if got := sql("SELECT end_ns FROM causalatch.spans FINAL" + where + " AND span_id='" + hex.EncodeToString(firstSpans[1].SpanId) + "'"); got != strconv.FormatUint(firstSpans[1].EndTimeUnixNano, 10) {
 		t.Fatalf("first payload changed: %s", got)
 	}

@@ -1,0 +1,25 @@
+<clickhouse>
+    <users>
+        <default>
+            <networks replace="replace">
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+            </networks>
+        </default>
+        <spool_writer>
+            <password_sha256_hex>WRITER_SHA256</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <grants>
+                <query>GRANT SELECT, INSERT ON causalatch.spans</query>
+                <query>GRANT SELECT ON system.tables</query>
+            </grants>
+        </spool_writer>
+        <spool_reader>
+            <password_sha256_hex>READER_SHA256</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <grants>
+                <query>GRANT SELECT ON causalatch.spans</query>
+            </grants>
+        </spool_reader>
+    </users>
+</clickhouse>

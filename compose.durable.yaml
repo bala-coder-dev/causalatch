@@ -42,6 +42,7 @@ services:
     ulimits:
       core: {soft: 0, hard: 0}
     mem_limit: 256m
+    memswap_limit: 256m
     restart: unless-stopped
 
   collector:
@@ -52,8 +53,6 @@ services:
     ports:
       - "127.0.0.1:24317:4317"
       - "127.0.0.1:24318:4318"
-    healthcheck:
-      disable: true
     depends_on:
       normalizer:
         condition: service_healthy
@@ -62,6 +61,7 @@ services:
     ulimits:
       core: {soft: 0, hard: 0}
     mem_limit: 256m
+    memswap_limit: 256m
     restart: unless-stopped
 
 secrets:

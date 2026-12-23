@@ -4,9 +4,14 @@ receivers:
       grpc:
         endpoint: 0.0.0.0:4317
         max_recv_msg_size_mib: 4
+        max_concurrent_streams: 16
       http:
         endpoint: 0.0.0.0:4318
         max_request_body_size: 4194304
+        read_header_timeout: 3s
+        read_timeout: 10s
+        write_timeout: 12s
+        idle_timeout: 30s
 
 processors:
   memory_limiter:

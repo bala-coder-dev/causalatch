@@ -2,9 +2,9 @@ name: Console CI
 
 on:
   push:
-    branches: [phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, main]
+    branches: [phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, phase-9/production-readiness, main]
   pull_request:
-    branches: [phase-3/causal-reconstruction, phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, main]
+    branches: [phase-3/causal-reconstruction, phase-4/investigation-console, phase-5/performance-reliability, phase-6/backend-hardening, phase-7/performance-optimization, phase-8/cross-store-consistency, phase-9/production-readiness, main]
 
 permissions:
   contents: read
@@ -94,3 +94,40 @@ jobs:
       - name: Stop disposable performance stack
         if: always()
         run: docker compose -p causalatch-perf -f compose.yaml -f compose.perf.yaml down --volumes
+
+  durable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Configure disposable durable ingest
+        id: durable
+        run: |
+          dir="$RUNNER_TEMP/causalatch-durable"
+          CAUSALATCH_DURABLE_FIXTURES="$dir" sh deploy/test-durable-compose.sh configure
+          echo "CAUSALATCH_DURABLE_USERS_FILE=$dir/users.xml" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_DURABLE_PASSWORD_FILE=$dir/writer" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_DURABLE_READER_FILE=$dir/reader" >> "$GITHUB_ENV"
+      - name: Verify Collector configuration and live recovery
+        env:
+          CAUSALATCH_DURABLE_INTEGRATION: '1'
+        run: |
+          docker run --rm --mount "type=bind,source=$PWD/deploy/collector-durable.yaml,target=/cfg.yaml,readonly" otel/opentelemetry-collector-contrib:0.144.0 validate --config=/cfg.yaml
+          docker compose -f compose.durable.yaml up -d --build --wait --wait-timeout 120
+          go test -race -count=1 -v ./internal/telemetry -run '^TestDurable(ComposeRecovery|ProcessCrash|DeliveryUncertainAcknowledgement|Admission.*)$'
+      - name: Collect durable service diagnostics
+        if: failure() && steps.durable.outcome == 'success'
+        run: docker compose -f compose.durable.yaml logs --no-color --tail 50
+      - name: Stop disposable durable stack
+        if: always() && steps.durable.outcome == 'success'
+        run: docker compose -f compose.durable.yaml down --volumes
+      - name: Hard power cut and recovery in Linux guests
+        run: |
+          docker run --rm --mount "type=bind,source=$PWD,target=/src,readonly" -w /src golang:1.27.5-alpine sh deploy/test-durable-host.sh
+      - name: Measure growth through one million identities
+        env:
+          CAUSALATCH_LEDGER_BENCH: '1'
+        run: go test -count=1 -v ./internal/telemetry -run '^TestDurableLedgerGrowth$'

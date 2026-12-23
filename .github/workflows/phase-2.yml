@@ -2,9 +2,9 @@ name: Telemetry CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, phase-9/production-readiness]
   push:
-    branches: [main, phase-2/telemetry-ingestion, phase-3/causal-reconstruction]
+    branches: [main, phase-2/telemetry-ingestion, phase-3/causal-reconstruction, phase-9/production-readiness]
 
 permissions:
   contents: read
