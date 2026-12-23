@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"causalatch/internal/replay"
+	"causalatch/internal/storefence"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -63,6 +64,11 @@ func reconcileExisting(ctx context.Context, path, run, request string) (reconcil
 }
 
 func openReconciliationDB(ctx context.Context, path string, identity os.FileInfo, readOnly bool) (*bolt.DB, error) {
+	if !readOnly {
+		if err := storefence.CheckWriter(path); err != nil {
+			return nil, err
+		}
+	}
 	if !identity.Mode().IsRegular() || identity.Size() == 0 {
 		return nil, errors.New("reconciliation requires an existing, nonempty runtime database file")
 	}
@@ -103,6 +109,11 @@ func openReconciliationDB(ctx context.Context, path string, identity os.FileInfo
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, db.Close())
+	}
+	if !readOnly {
+		if err := storefence.CheckWriter(path); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
 	}
 	db.NoFreelistSync = false // Use normal freelist persistence on repair commit.
 	return db, nil

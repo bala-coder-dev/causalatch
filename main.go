@@ -17,6 +17,9 @@ import (
 )
 
 func execute() (result error) {
+	if len(os.Args) > 1 && os.Args[1] == "checkpoint-files" {
+		return checkpointFiles(os.Args[2:], os.Stdin, os.Stdout)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "reconcile" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

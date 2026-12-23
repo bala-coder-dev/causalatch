@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"causalatch/internal/storefence"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -69,6 +70,9 @@ type Spool struct {
 func OpenSpool(path string) (*Spool, error) { return openSpool(path, durableLimits) }
 
 func openSpool(path string, limits spoolLimits) (*Spool, error) {
+	if err := storefence.CheckWriter(path); err != nil {
+		return nil, err
+	}
 	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil || !dir.IsDir() || (runtime.GOOS != "windows" && dir.Mode().Perm() != 0700) {
 		return nil, errors.New("telemetry spool requires a private directory with mode 0700")
@@ -99,6 +103,9 @@ func openSpool(path string, limits spoolLimits) (*Spool, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
+	}
+	if err := storefence.CheckWriter(path); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	s := &Spool{db: db, limits: limits, writer: make(chan struct{}, 1), notify: make(chan struct{}, 1)}
 	if fresh {

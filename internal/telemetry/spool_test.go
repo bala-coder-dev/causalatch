@@ -17,6 +17,31 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestCheckpointPendingFixture(t *testing.T) {
+	path := os.Getenv("CAUSALATCH_CHECKPOINT_SPOOL")
+	if path == "" {
+		t.Skip("Compose fixture")
+	}
+	db, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.View(func(tx *bolt.Tx) error {
+		identity, err := InspectCheckpoint(tx, path)
+		if err != nil {
+			return err
+		}
+		if identity.Identities != 3 || identity.OutstandingSpans != 2 {
+			t.Fatalf("unexpected spool fixture: %+v", identity)
+		}
+		_, data := tx.Bucket(spoolPending).Cursor().First()
+		return os.WriteFile(os.Getenv("CAUSALATCH_CHECKPOINT_PENDING_ROW"), data[8:], 0600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testSpool(t testing.TB, limits spoolLimits) (*Spool, string) {
 	t.Helper()
 	dir := t.TempDir()

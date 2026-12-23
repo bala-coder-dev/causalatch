@@ -7,9 +7,50 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"strings"
 
 	bolt "go.etcd.io/bbolt"
 )
+
+type CheckpointIdentity struct {
+	Endpoint         string
+	TableUUID        string
+	Identities       uint64
+	OutstandingSpans uint64
+	OutstandingBytes uint64
+	Mismatch         bool
+}
+
+// InspectCheckpoint verifies an existing spool snapshot without opening a writer.
+func InspectCheckpoint(tx *bolt.Tx, path string) (CheckpointIdentity, error) {
+	var identity CheckpointIdentity
+	info, err := os.Lstat(path + ".initialized")
+	if err != nil {
+		return identity, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return identity, errors.New("invalid spool initialization marker")
+	}
+	s := Spool{limits: durableLimits}
+	if err := s.validate(tx); err != nil {
+		return identity, err
+	}
+	meta := tx.Bucket(spoolMeta)
+	endpoint, uuid, ok := strings.Cut(string(meta.Get(spoolDestinationKey)), "\n")
+	if !ok || endpoint == "" || !validTableUUID(uuid) {
+		return identity, errors.New("checkpoint requires an original spool binding")
+	}
+	counts, err := countsFrom(meta)
+	if err != nil {
+		return identity, err
+	}
+	return CheckpointIdentity{
+		Endpoint: endpoint, TableUUID: uuid, Identities: counts.identities,
+		OutstandingSpans: counts.pendingSpans, OutstandingBytes: counts.pendingBytes,
+		Mismatch: s.mismatch.Load(),
+	}, nil
+}
 
 func ledgerKeyValid(key []byte) bool {
 	var id [24]byte

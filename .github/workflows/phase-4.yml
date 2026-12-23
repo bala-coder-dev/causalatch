@@ -152,3 +152,22 @@ jobs:
           name: phase9-qualification
           path: ${{ runner.temp }}/phase9-qualification
           if-no-files-found: error
+
+  checkpoint:
+    if: github.ref_name == 'phase-9/production-readiness' || github.head_ref == 'phase-9/production-readiness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Qualify full checkpoint and isolated restore
+        run: CHECKPOINT_TEST_OUTPUT="$RUNNER_TEMP/checkpoint-evidence" bash deploy/test-checkpoint.sh
+      - name: Retain checkpoint evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase9-checkpoint
+          path: ${{ runner.temp }}/checkpoint-evidence
+          if-no-files-found: error

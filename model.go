@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"causalatch/internal/storefence"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -65,9 +66,15 @@ var conflictsBucket = []byte("conflicts")
 var errRecordConflict = errors.New("conflicting runtime record")
 
 func openStore(path string) (*bolt.DB, error) {
+	if err := storefence.CheckWriter(path); err != nil {
+		return nil, err
+	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
+	}
+	if err := storefence.CheckWriter(path); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{recordsBucket, runsBucket, ticketsBucket, conflictsBucket} {
