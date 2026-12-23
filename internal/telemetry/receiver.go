@@ -25,17 +25,31 @@ type Store interface {
 
 type Receiver struct {
 	store                      Store
+	spool                      *Spool
 	logger                     *slog.Logger
 	stored, rejected, failures atomic.Uint64
 	slots                      chan struct{}
 }
 
 func NewReceiver(store Store, logger *slog.Logger) http.Handler {
-	r := &Receiver{store: store, logger: logger, slots: make(chan struct{}, 4)}
+	return newReceiver(store, nil, logger)
+}
+
+func NewDurableReceiver(spool *Spool, logger *slog.Logger) http.Handler {
+	return newReceiver(nil, spool, logger)
+}
+
+func newReceiver(store Store, spool *Spool, logger *slog.Logger) http.Handler {
+	r := &Receiver{store: store, spool: spool, logger: logger, slots: make(chan struct{}, 4)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/traces", r.export)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, req *http.Request) {
-		if err := store.Ping(req.Context()); err != nil {
+		if spool != nil {
+			if binding, err := spool.destination(); err != nil || binding == "" {
+				http.Error(w, "spool unavailable", 503)
+				return
+			}
+		} else if err := store.Ping(req.Context()); err != nil {
 			http.Error(w, "storage unavailable", 503)
 			return
 		}
@@ -93,7 +107,39 @@ func (r *Receiver) export(w http.ResponseWriter, req *http.Request) {
 		write(400, &code.Status{Code: 3, Message: "invalid or oversized OTLP body"})
 		return
 	}
-	rows, rejected := normalize(&payload)
+	if r.spool != nil {
+		count := 0
+		for _, resource := range payload.GetResourceSpans() {
+			for _, scope := range resource.GetScopeSpans() {
+				count += len(scope.GetSpans())
+				if count > durableBatchSpans {
+					r.failures.Add(1)
+					write(400, &code.Status{Code: 3, Message: "telemetry batch exceeds admission limits"})
+					return
+				}
+			}
+		}
+	}
+	rows, rejected := normalizeBatch(&payload, r.spool != nil)
+	if r.spool != nil {
+		if rejected != 0 {
+			r.rejected.Add(uint64(rejected))
+			write(400, &code.Status{Code: 3, Message: "telemetry batch contains invalid or conflicting spans"})
+			return
+		}
+		if err := r.spool.admit(req.Context(), rows); err != nil {
+			r.failures.Add(1)
+			if errors.Is(err, errSpoolConflict) || errors.Is(err, errSpoolBatch) {
+				write(400, &code.Status{Code: 3, Message: err.Error()})
+				return
+			}
+			r.logger.Warn("durable telemetry admission failed", "reason", "spool unavailable or at capacity")
+			write(503, &code.Status{Code: 14, Message: "telemetry spool unavailable or at capacity"})
+			return
+		}
+		write(200, &collector.ExportTraceServiceResponse{})
+		return
+	}
 	if len(rows) > 0 {
 		if err := r.store.Insert(req.Context(), rows); err != nil {
 			r.failures.Add(1)

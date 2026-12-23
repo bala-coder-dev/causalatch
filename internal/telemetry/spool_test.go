@@ -1,0 +1,160 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	bolt "go.etcd.io/bbolt"
+	trace "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func testSpool(t testing.TB, limits spoolLimits) (*Spool, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "telemetry.db")
+	s, err := openSpool(path, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.bind(context.Background(), "test-destination"); err != nil {
+		t.Fatal(err)
+	}
+	return s, path
+}
+
+func observedCounts(t testing.TB, s *Spool) spoolCounts {
+	t.Helper()
+	var counts spoolCounts
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		counts, err = countsFrom(tx.Bucket(spoolMeta))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return counts
+}
+
+func TestDurableAdmissionPrivacyAndAtomicBatch(t *testing.T) {
+	s, path := testSpool(t, durableLimits)
+	request, _ := pair(t)
+	scope := request.ResourceSpans[0].ScopeSpans[0]
+	// Exercise deduplication after filtering, including a retry with a removed field.
+	dupe := proto.CloneOf(scope.Spans[0])
+	dupe.TraceState = marker
+	scope.Spans = append(scope.Spans, dupe)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewDurableReceiver(s, logger)
+	post := func() int {
+		t.Helper()
+		body, err := proto.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", "/v1/traces", bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-protobuf")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	if status := post(); status != 200 {
+		t.Fatal(status)
+	}
+	first := observedCounts(t, s)
+	if first.identities != 2 || first.pendingSpans != 2 || first.pendingBytes == 0 {
+		t.Fatal(first)
+	}
+	scope.Spans = scope.Spans[:2]
+	newSpan := proto.CloneOf(scope.Spans[0])
+	newSpan.SpanId = []byte("newspan1")
+	conflict := proto.CloneOf(scope.Spans[1])
+	conflict.EndTimeUnixNano++
+	scope.Spans = []*trace.Span{newSpan, conflict}
+	if status := post(); status != 400 {
+		t.Fatal(status)
+	}
+	scope.Spans = []*trace.Span{newSpan, {}}
+	if status := post(); status != 400 {
+		t.Fatal(status)
+	}
+	if got := observedCounts(t, s); got != first {
+		t.Fatal("partial admission", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(raw, []byte(marker)) || !bytes.Contains(raw, []byte(`"operation_name":"chat"`)) {
+		t.Fatal("spool privacy or preservation check failed", err)
+	}
+	reopened, err := OpenSpool(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := observedCounts(t, reopened); got != first {
+		t.Fatal(got)
+	}
+	if err := reopened.bind(t.Context(), "different"); err == nil {
+		t.Fatal("spool rebound")
+	}
+}
+
+func TestSpoolConcurrentFirstAdmissionAndCapacity(t *testing.T) {
+	s, _ := testSpool(t, spoolLimits{1, 1, 4096, durableLimits.fileBytes})
+	a := Span{TraceID: "trace", SpanID: "one", End: 1}
+	b := a
+	b.End++
+	var group sync.WaitGroup
+	results := make(chan error, 2)
+	for _, row := range []Span{a, b} {
+		group.Go(func() { results <- s.admit(t.Context(), []Span{row}) })
+	}
+	group.Wait()
+	x, y := <-results, <-results
+	if !((x == nil && errors.Is(y, errSpoolConflict)) || (y == nil && errors.Is(x, errSpoolConflict))) {
+		t.Fatalf("want one admission and one conflict, got %v and %v", x, y)
+	}
+	if x, y := s.admit(t.Context(), []Span{a}), s.admit(t.Context(), []Span{b}); !((x == nil && errors.Is(y, errSpoolConflict)) || (y == nil && errors.Is(x, errSpoolConflict))) {
+		t.Fatal("duplicate retry at capacity did not succeed")
+	}
+	if err := s.admit(t.Context(), []Span{{TraceID: "trace", SpanID: "two"}}); !errors.Is(err, errSpoolFull) {
+		t.Fatal(err)
+	}
+	if got := observedCounts(t, s); got.identities != 1 || got.pendingSpans != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestDurableInputSpanCapCountsDuplicates(t *testing.T) {
+	s, _ := testSpool(t, durableLimits)
+	request, _ := pair(t)
+	scope := request.ResourceSpans[0].ScopeSpans[0]
+	for len(scope.Spans) <= durableBatchSpans {
+		scope.Spans = append(scope.Spans, scope.Spans[0])
+	}
+	body, err := proto.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/v1/traces", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	NewDurableReceiver(s, slog.New(slog.NewTextHandler(io.Discard, nil))).ServeHTTP(w, r)
+	if w.Code != 400 || observedCounts(t, s).identities != 0 {
+		t.Fatal(w.Code)
+	}
+}

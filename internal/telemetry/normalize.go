@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math"
+	"reflect"
 	"strings"
 
 	"causalatch/internal/replay"
@@ -186,6 +187,12 @@ func validID(id []byte, size int) bool {
 }
 
 func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
+	return normalizeBatch(req, false)
+}
+
+// Durable admission may accept identical, already filtered rows in one batch.
+// Development ingestion retains its existing partial-success behavior.
+func normalizeBatch(req *collector.ExportTraceServiceRequest, durable bool) ([]Span, int) {
 	var rows []Span
 	rejected := 0
 	indices := make(map[identity]int)
@@ -201,11 +208,11 @@ func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
 					continue
 				}
 				key := identity{hex.EncodeToString(source.GetTraceId()), hex.EncodeToString(source.GetSpanId())}
-				if _, exists := indices[key]; exists {
+				previous, exists := indices[key]
+				if exists && !durable {
 					rejected++
 					continue
 				}
-				indices[key] = len(rows)
 				attrs := attributes(source.GetAttributes(), spanMetadata)
 				run, _ := attrs["causalatch.run_id"].(string)
 				record, _ := attrs["causalatch.record_id"].(string)
@@ -222,6 +229,13 @@ func normalize(req *collector.ExportTraceServiceRequest) ([]Span, int) {
 				for _, link := range source.GetLinks() {
 					row.Links = append(row.Links, Link{hex.EncodeToString(link.GetTraceId()), hex.EncodeToString(link.GetSpanId())})
 				}
+				if exists {
+					if !reflect.DeepEqual(rows[previous], row) {
+						rejected++
+					}
+					continue
+				}
+				indices[key] = len(rows)
 				rows = append(rows, row)
 			}
 		}
