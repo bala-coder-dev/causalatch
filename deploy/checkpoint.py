@@ -118,7 +118,10 @@ def stop_warehouse(name):
 
 def schema(name, expected_uuid):
     actual = sql(name, "SELECT toString(uuid) FROM system.tables "
-                       "WHERE database='causalatch' AND name='spans'")
+                       "WHERE database='causalatch' AND name='spans' "
+                       "AND engine='ReplacingMergeTree' AND sorting_key='trace_id, span_id' "
+                       "AND partition_key='cityHash64(trace_id) % 16' "
+                       "AND startsWith(engine_full, 'ReplacingMergeTree PARTITION BY')")
     require(actual == expected_uuid, "ClickHouse UUID differs from the original spool binding")
     ddl = sql(name, f"SHOW CREATE TABLE {TABLE} FORMAT TabSeparatedRaw")
     require(ddl.startswith(f"CREATE TABLE {TABLE}"), "unexpected warehouse table")
@@ -175,6 +178,8 @@ def fence_source(args, token):
         source = inspect(name)
         require(not source["State"]["Running"] and source["HostConfig"]["RestartPolicy"]["Name"] == "no",
                 "source writer is not fenced")
+        require(source["State"]["ExitCode"] == 0 and not source["State"]["OOMKilled"],
+                "source writer did not drain and stop cleanly")
     # Isolate administrative connections even if an old container is started
     # manually. Only the trusted local Docker principal retains exec access.
     for network in warehouse["NetworkSettings"]["Networks"]:
@@ -284,6 +289,9 @@ def restore(args):
     token = uuid.uuid4().hex
     target = root / ("investigation-" + token)
     target.mkdir(mode=0o700)
+    for file in ("runtime.db", "telemetry.db"):
+        write(target / (file + FENCE), encode({"checkpoint": bundle.name, "mode": "investigation"}))
+    syncdir(target)
     for file in FILES:
         with (bundle / file).open("rb") as source, (target / file).open("xb") as destination:
             shutil.copyfileobj(source, destination, length=1 << 20)
@@ -291,7 +299,6 @@ def restore(args):
             os.fsync(destination.fileno())
         require(digest(target / file) == manifest["files"][file], f"artifact changed during staging: {file}")
     for file in ("runtime.db", "telemetry.db"):
-        write(target / (file + FENCE), encode({"checkpoint": bundle.name, "mode": "investigation"}))
         (target / file).chmod(0o400)
     metadata = json.loads(get(args.binary, "checkpoint-files", "-runtime", str(target / "runtime.db"),
                               "-spool", str(target / "telemetry.db")))

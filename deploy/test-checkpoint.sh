@@ -68,6 +68,23 @@ if "${checkpoint[@]}" restore --bundle "$bundle" --catalog "$root/catalog" --bin
   exit 1
 fi
 sudo mkdir -m 0700 "$root/archives/.interrupted"
+sudo python3 - "$root" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+process = subprocess.Popen(
+    [str(root / "causalatch"), "checkpoint-files", "-runtime", str(root / "runtime.db"),
+     "-spool", str(root / "spool/telemetry.db"), "-capture", str(root / "archives/.interrupted")],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+)
+try:
+    assert json.loads(process.stdout.readline())["Spool"]["Identities"] == 3
+finally:
+    process.kill()
+    process.wait()
+assert not (root / "archives/.interrupted/sealed").exists()
+print("Checkpoint process killed after bbolt capture and before publication")
+PY
 if "${checkpoint[@]}" publish --bundle "$root/archives/.interrupted" --catalog "$root/catalog"; then
   echo 'Interrupted capture was published' >&2
   exit 1
@@ -98,18 +115,95 @@ print(f"UUID preserved: {sys.argv[3]}; 2 logical rows, 3 identities, 2 outstandi
 PY
 sudo env "PATH=$PATH" CAUSALATCH_RESTORED_RUNTIME="$target/runtime.db" \
   "$cp" test -count=1 -v . -run '^TestCheckpointRestoredRuntime$'
+sudo env "PATH=$PATH" CAUSALATCH_CHECKPOINT_RESTORED_SPOOL="$target/telemetry.db" \
+  "$cp" test -count=1 -v ./internal/telemetry -run '^TestCheckpointRestoredPendingRetry$'
+volume=$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["warehouse_volume"])' "$target/investigation.json")
+restart=$project-investigation
+docker run -d --name "$restart" --network none --restart no \
+  --mount "type=volume,source=$volume,target=/var/lib/clickhouse" \
+  -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8.15.35
+for i in $(seq 1 30); do
+  docker exec "$restart" clickhouse-client --query 'SELECT 1' && break
+  sleep 1
+done
+[ "$(docker exec "$restart" clickhouse-client --query "SELECT uuid FROM system.tables WHERE database='causalatch' AND name='spans'")" = "$original" ]
+[ "$(docker exec "$restart" clickhouse-client --query 'SELECT count() FROM causalatch.spans FINAL')" = 2 ]
+docker stop "$restart"
+docker rm "$restart"
+
+# Terminate a real staging process after the files are staged, before it can
+# launch the warehouse or write the investigation completion record.
+sudo python3 - "$bundle" "$root/catalog" "$root/restored" "$root/causalatch" <<'PY'
+import importlib.util, os, sys
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("checkpoint", "deploy/checkpoint.py")
+checkpoint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checkpoint)
+bundle, catalog, root, binary = sys.argv[1:]
+child = os.fork()
+if child == 0:
+    original = checkpoint.get
+    def interrupt(*args):
+        if args[1] == "checkpoint-files":
+            os._exit(47)
+        return original(*args)
+    checkpoint.get = interrupt
+    checkpoint.restore(SimpleNamespace(bundle=bundle, catalog=catalog, root=root, binary=binary, allow_stale=False))
+    os._exit(1)
+_, status = os.waitpid(child, 0)
+assert os.waitstatus_to_exitcode(status) == 47
+PY
+
+variant() {
+  sudo python3 - "$bundle" "$1" <<'PY'
+import json, shutil, sys, uuid
+from pathlib import Path
+source = Path(sys.argv[1])
+key = uuid.uuid4().hex
+target = source.with_name(key)
+shutil.copytree(source, target)
+path = target / "manifest.json"
+manifest = json.loads(path.read_bytes())
+manifest["id"] = key
+mode = sys.argv[2]
+if mode == "stale":
+    manifest["created_ns"] -= 1
+elif mode == "uuid":
+    manifest["binding"]["Spool"]["TableUUID"] = str(uuid.uuid4())
+else:
+    before = manifest["ddl"]
+    manifest["ddl"] = before.replace("index_granularity = 2048", "index_granularity = 4096")
+    assert manifest["ddl"] != before
+path.write_text(json.dumps(manifest))
+print(target)
+PY
+}
+for mode in stale uuid schema; do
+  changed=$(variant "$mode")
+  "${checkpoint[@]}" publish --bundle "$changed" --catalog "$root/catalog"
+  options=()
+  if [ "$mode" != stale ]; then options=(--allow-stale); fi
+  if "${checkpoint[@]}" restore "${options[@]}" --bundle "$changed" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored" > "$evidence/$mode.log" 2>&1; then
+    echo "Restore accepted $mode checkpoint" >&2
+    exit 1
+  fi
+done
+rg -q 'stale checkpoint' "$evidence/stale.log"
+rg -q 'restored bbolt checkpoints differ' "$evidence/uuid.log"
+rg -qi 'different definition|schema mismatch|settings' "$evidence/schema.log"
+sudo test "$(sudo find "$root/restored" -name investigation.json | wc -l)" -eq 1
 if "${checkpoint[@]}" activate; then
   echo 'Writable promotion unexpectedly succeeded' >&2
   exit 1
 fi
 sudo mv "$bundle/warehouse.zip" "$root/warehouse.saved"
-if "${checkpoint[@]}" restore --bundle "$bundle" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored"; then
+if "${checkpoint[@]}" restore --allow-stale --bundle "$bundle" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored"; then
   echo 'Restore accepted missing component' >&2
   exit 1
 fi
 sudo mv "$root/warehouse.saved" "$bundle/warehouse.zip"
 printf x | sudo tee -a "$bundle/warehouse.zip" >/dev/null
-if "${checkpoint[@]}" restore --bundle "$bundle" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored"; then
+if "${checkpoint[@]}" restore --allow-stale --bundle "$bundle" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored"; then
   echo 'Restore accepted corrupt component' >&2
   exit 1
 fi

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -39,6 +40,55 @@ func TestCheckpointPendingFixture(t *testing.T) {
 		return os.WriteFile(os.Getenv("CAUSALATCH_CHECKPOINT_PENDING_ROW"), data[8:], 0600)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckpointRestoredPendingRetry(t *testing.T) {
+	path := os.Getenv("CAUSALATCH_CHECKPOINT_RESTORED_SPOOL")
+	if path == "" {
+		t.Skip("Compose fixture")
+	}
+	if spool, err := OpenSpool(path); err == nil {
+		spool.Close()
+		t.Fatal("staged spool was writable")
+	}
+	// Test the ledger's admission rules on a disposable copy without a
+	// delivery worker or access to either warehouse.
+	copyPath := filepath.Join(t.TempDir(), "telemetry.db")
+	if err := os.Chmod(filepath.Dir(copyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(copyPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := OpenSpool(copyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	before := observedCounts(t, spool)
+	batch, err := spool.next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(batch.payload(), []byte{'\n'})
+	var span Span
+	if err := json.Unmarshal(line, &span); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.admit(t.Context(), []Span{span}); err != nil {
+		t.Fatal("restored ledger rejected an exact pending retry", err)
+	}
+	span.End++
+	if err := spool.admit(t.Context(), []Span{span}); !errors.Is(err, errSpoolConflict) {
+		t.Fatal("restored ledger accepted a conflicting retry", err)
+	}
+	if after := observedCounts(t, spool); before != after {
+		t.Fatal("retry changed the restored pending overlap")
 	}
 }
 
