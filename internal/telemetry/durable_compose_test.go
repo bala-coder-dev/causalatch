@@ -175,6 +175,7 @@ func TestDurableComposeRecovery(t *testing.T) {
 		t.Fatal("gRPC did not report a retryable outage", grpcErr)
 	}
 	docker("kill", collector)
+	client.CloseIdleConnections()
 	docker("start", normalizer)
 	docker("start", collector)
 	bootDeadline := time.Now().Add(15 * time.Second)
@@ -183,6 +184,24 @@ func TestDurableComposeRecovery(t *testing.T) {
 			t.Fatal("offline normalizer startup did not wait for verification")
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+	// Probe the restarted Collector with empty requests. These exercise its
+	// listeners without forwarding any spans to the normalizer.
+	empty := &collect.ExportTraceServiceRequest{}
+	for {
+		if code, err := httpPost(empty); err == nil && code == http.StatusOK {
+			break
+		}
+		if time.Now().After(bootDeadline) {
+			t.Fatal("Collector HTTP listener did not restart")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	ready, stopReady := context.WithDeadline(ctx, bootDeadline)
+	_, readyErr := grpcClient.Export(ready, empty, grpc.WaitForReady(true))
+	stopReady()
+	if readyErr != nil {
+		t.Fatal("Collector gRPC listener did not restart", readyErr)
 	}
 	if code, err := httpPost(first); err != nil || code != http.StatusServiceUnavailable {
 		t.Fatalf("offline restart did not reject HTTP admission: %d %v", code, err)
