@@ -177,15 +177,22 @@ func TestDurableComposeRecovery(t *testing.T) {
 	docker("kill", collector)
 	docker("start", normalizer)
 	docker("start", collector)
-	for ctx.Err() == nil {
-		if code, err := httpPost(first); code == 200 && err == nil {
-			break
+	bootDeadline := time.Now().Add(15 * time.Second)
+	for !strings.Contains(docker("logs", "--tail", "20", normalizer), "waiting for durable telemetry destination verification") {
+		if time.Now().After(bootDeadline) {
+			t.Fatal("offline normalizer startup did not wait for verification")
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if ctx.Err() != nil {
-		t.Fatal("the persisted spool could not reopen during outage")
+	if code, err := httpPost(first); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("offline restart did not reject HTTP admission: %d %v", code, err)
 	}
+	if _, err := grpcClient.Export(ctx, second); status.Code(err) != codes.Unavailable {
+		t.Fatal("offline restart did not reject gRPC admission", err)
+	}
+	docker("start", db)
+	where := " WHERE trace_id='" + hex.EncodeToString(traceID) + "'"
+	queryEventually("SELECT count() FROM causalatch.spans FINAL"+where, "3")
 	conflict := proto.CloneOf(first)
 	conflicting := conflict.ResourceSpans[0].ScopeSpans[0].Spans
 	conflicting[0].SpanId = []byte("notadded")
@@ -196,9 +203,6 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if _, err := grpcClient.Export(ctx, conflict); status.Code(err) != codes.InvalidArgument {
 		t.Fatal("gRPC did not report a permanent conflict", err)
 	}
-	docker("start", db)
-	where := " WHERE trace_id='" + hex.EncodeToString(traceID) + "'"
-	queryEventually("SELECT count() FROM causalatch.spans FINAL"+where, "3")
 	if got := sql("SELECT * FROM causalatch.spans FINAL" + where + " FORMAT JSONEachRow"); strings.Contains(got, marker) {
 		t.Fatal("filtered marker reached ClickHouse")
 	}

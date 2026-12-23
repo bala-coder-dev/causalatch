@@ -184,8 +184,8 @@ func TestDurableDestinationMismatchSurvivesOutage(t *testing.T) {
 	}
 	scenario.Store(1)
 	s = open()
-	if err := s.PrepareDelivery(t.Context(), dest); err != nil {
-		t.Fatal("first outage prevented reopen", err)
+	if err := s.PrepareDelivery(t.Context(), dest); !errors.Is(err, errDestinationUnavailable) {
+		t.Fatal("offline restart accepted an unverified destination", err)
 	}
 	scenario.Store(2)
 	batch, err := s.next()

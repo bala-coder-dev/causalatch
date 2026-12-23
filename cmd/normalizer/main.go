@@ -64,7 +64,7 @@ func run(logger *slog.Logger) error {
 			return err
 		}
 		defer spool.Close()
-		if err := spool.PrepareDelivery(ctx, storage); err != nil {
+		if err := spool.WaitForDelivery(ctx, storage, logger); err != nil {
 			return err
 		}
 		worker, cancel := context.WithCancel(ctx)

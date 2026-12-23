@@ -21,8 +21,8 @@ var (
 	errDestinationUnavailable = errors.New("durable telemetry destination temporarily unavailable")
 )
 
-// PrepareDelivery binds a new spool to an empty table. A bound spool can
-// reopen during temporary outages unless a known mismatch remains unresolved.
+// PrepareDelivery verifies the destination for this process and binds a new
+// spool only to an empty table.
 func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 	binding, err := s.destination()
 	if err != nil {
@@ -36,11 +36,7 @@ func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 		if endpoint != dest.URL {
 			return errors.Join(errDestinationMismatch, errors.New("telemetry spool is bound to a different endpoint"), s.markDestination(ctx, true))
 		}
-		err := s.verifyDestination(ctx, dest, binding)
-		if errors.Is(err, errDestinationUnavailable) && !s.mismatch.Load() {
-			return nil
-		}
-		return err
+		return s.verifyDestination(ctx, dest, binding)
 	}
 	identity, err := dest.tableIdentity(ctx)
 	if err != nil {
@@ -58,6 +54,25 @@ func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 		return err
 	}
 	return s.verifyDestination(ctx, dest, binding)
+}
+
+// WaitForDelivery retries temporary startup outages before ingestion or
+// delivery can start. A definitive mismatch fails startup.
+func (s *Spool) WaitForDelivery(ctx context.Context, dest ClickHouse, logger *slog.Logger) error {
+	for delay := 250 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
+		err := s.PrepareDelivery(ctx, dest)
+		if !errors.Is(err, errDestinationUnavailable) {
+			return err
+		}
+		logger.Warn("waiting for durable telemetry destination verification")
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func validTableUUID(uuid string) bool {
