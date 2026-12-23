@@ -188,9 +188,9 @@ for mode in stale uuid schema; do
     exit 1
   fi
 done
-rg -q 'stale checkpoint' "$evidence/stale.log"
-rg -q 'restored bbolt checkpoints differ' "$evidence/uuid.log"
-rg -qi 'different definition|schema mismatch|settings' "$evidence/schema.log"
+grep -q 'stale checkpoint' "$evidence/stale.log"
+grep -q 'restored bbolt checkpoints differ' "$evidence/uuid.log"
+grep -Fq 'The table has a different definition' "$evidence/schema.log"
 sudo test "$(sudo find "$root/restored" -name investigation.json | wc -l)" -eq 1
 if "${checkpoint[@]}" activate; then
   echo 'Writable promotion unexpectedly succeeded' >&2
