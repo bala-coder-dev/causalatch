@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +16,118 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 	"google.golang.org/protobuf/proto"
 )
+
+type spoolCommitBarrier struct {
+	bolt.DefaultLogger
+	pause func()
+}
+
+func (b spoolCommitBarrier) Debugf(format string, _ ...any) {
+	if format == "Committing transaction %d" {
+		b.pause()
+	}
+}
+
+type destinationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f destinationTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDurableAdmissionSerializedWithDestinationMismatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, path := testSpool(t, durableLimits)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		committing, release := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
+		barrier := spoolCommitBarrier{
+			DefaultLogger: bolt.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+			pause: sync.OnceFunc(func() {
+				close(committing)
+				<-release
+			}),
+		}
+		db, err := bolt.Open(path, 0600, &bolt.Options{Logger: &barrier})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.db = db
+		admitted := make(chan error, 1)
+		go func() { admitted <- s.admit(t.Context(), []Span{spoolTestRow(1)}) }()
+		// The admission callback has returned, but bbolt has yet to write.
+		<-committing
+
+		verified := make(chan error, 1)
+		dest := ClickHouse{URL: "http://warehouse", Client: &http.Client{
+			Transport: destinationTestTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("e0239fcf-51eb-4bf4-8f5f-4361171881ef\n"))}, nil
+			}),
+		}}
+		go func() {
+			verified <- s.verifyDestination(t.Context(), dest, dest.URL+"\ne0239fcf-51eb-4bf4-8f5f-4361171881ee")
+		}()
+		synctest.Wait()
+		if s.mismatch.Load() {
+			t.Fatal("mismatch became active before the in-flight admission committed")
+		}
+		resume()
+		if err := <-admitted; err != nil {
+			t.Fatal("admission ordered before mismatch failed", err)
+		}
+		if err := <-verified; !errors.Is(err, errDestinationMismatch) {
+			t.Fatal("replacement UUID did not activate the admission block", err)
+		}
+		if err := s.admit(t.Context(), []Span{spoolTestRow(2)}); !errors.Is(err, errDestinationMismatch) {
+			t.Fatal("admission ordered after mismatch was allowed", err)
+		}
+		if got := observedCounts(t, s); got.identities != 1 {
+			t.Fatal("unexpected admitted identities", got)
+		}
+	})
+}
+
+func TestDurableAdmissionRemainsBlockedOnMismatchPersistenceFailure(t *testing.T) {
+	s, path := testSpool(t, durableLimits)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db = readOnly
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.markDestination(ctx, true); !errors.Is(err, bolt.ErrDatabaseReadOnly) {
+		t.Fatal("expected marker persistence failure", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writable, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db = writable
+	if err := s.admit(t.Context(), []Span{spoolTestRow(1)}); !errors.Is(err, errDestinationMismatch) {
+		t.Fatal("admission resumed after the marker write failed", err)
+	}
+	if err := s.markDestination(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.admit(t.Context(), []Span{spoolTestRow(1)}); err != nil {
+		t.Fatal("a positive match did not restore admission after storage recovered", err)
+	}
+}
 
 func TestDurableDestinationMismatchSurvivesOutage(t *testing.T) {
 	const original = "e0239fcf-51eb-4bf4-8f5f-4361171881ee"

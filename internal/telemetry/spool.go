@@ -144,6 +144,10 @@ func openSpool(path string, limits spoolLimits) (*Spool, error) {
 func (s *Spool) Close() error { return s.db.Close() }
 
 func (s *Spool) update(ctx context.Context, fn func(*bolt.Tx) error) error {
+	return s.withWriter(ctx, func() error { return s.db.Update(fn) })
+}
+
+func (s *Spool) withWriter(ctx context.Context, fn func() error) error {
 	select {
 	case s.writer <- struct{}{}:
 		defer func() { <-s.writer }()
@@ -153,7 +157,7 @@ func (s *Spool) update(ctx context.Context, fn func(*bolt.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.db.Update(fn)
+	return fn()
 }
 
 // bind records the destination after its first-use check. An existing spool
@@ -183,32 +187,38 @@ func (s *Spool) bind(ctx context.Context, binding string) error {
 	})
 }
 
-// Block admissions as soon as a mismatch is observed. Keep that observation
-// across restarts and clear it only after a positive match.
+// Linearize destination changes against admission under the writer gate.
 func (s *Spool) markDestination(ctx context.Context, mismatch bool) error {
-	if !mismatch && !s.mismatch.Load() {
-		return nil
-	}
 	if mismatch {
-		s.mismatch.Store(true)
+		// A confirmed mismatch must take effect even if the probe's context ends.
+		ctx = context.WithoutCancel(ctx)
 	}
-	err := s.update(ctx, func(tx *bolt.Tx) error {
-		meta := tx.Bucket(spoolMeta)
-		if !mismatch {
-			return meta.Delete(spoolMismatchKey)
+	return s.withWriter(ctx, func() error {
+		if mismatch {
+			// Earlier admissions have committed or rolled back. Keep
+			// admission blocked even if the marker transaction fails.
+			s.mismatch.Store(true)
+		} else if !s.mismatch.Load() {
+			return nil
 		}
-		if meta.Get(spoolMismatchKey) != nil {
-			return errSpoolUnchanged
+		err := s.db.Update(func(tx *bolt.Tx) error {
+			meta := tx.Bucket(spoolMeta)
+			if !mismatch {
+				return meta.Delete(spoolMismatchKey)
+			}
+			if meta.Get(spoolMismatchKey) != nil {
+				return errSpoolUnchanged
+			}
+			return meta.Put(spoolMismatchKey, []byte{1})
+		})
+		if errors.Is(err, errSpoolUnchanged) {
+			err = nil
 		}
-		return meta.Put(spoolMismatchKey, []byte{1})
+		if err == nil && !mismatch {
+			s.mismatch.Store(false)
+		}
+		return err
 	})
-	if errors.Is(err, errSpoolUnchanged) {
-		err = nil
-	}
-	if err == nil && !mismatch {
-		s.mismatch.Store(false)
-	}
-	return err
 }
 
 func (s *Spool) admit(ctx context.Context, rows []Span) error {
@@ -285,9 +295,6 @@ func (s *Spool) admit(ctx context.Context, rows []Span) error {
 		record = append(record, payload.Bytes()...)
 		if err := pending.Put(key[:], record); err != nil {
 			return err
-		}
-		if s.mismatch.Load() {
-			return errDestinationMismatch
 		}
 		return counts.put(meta)
 	})

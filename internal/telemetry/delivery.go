@@ -31,8 +31,7 @@ func (s *Spool) PrepareDelivery(ctx context.Context, dest ClickHouse) error {
 	if binding != "" {
 		endpoint, uuid, ok := strings.Cut(binding, "\n")
 		if !ok || !validTableUUID(uuid) {
-			s.mismatch.Store(true)
-			return errors.New("invalid stored telemetry destination binding")
+			return errors.Join(errors.New("invalid stored telemetry destination binding"), s.markDestination(ctx, true))
 		}
 		if endpoint != dest.URL {
 			return errors.Join(errDestinationMismatch, errors.New("telemetry spool is bound to a different endpoint"), s.markDestination(ctx, true))
