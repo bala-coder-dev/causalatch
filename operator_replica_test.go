@@ -108,15 +108,19 @@ func TestOperatorAuthReplicaQualification(t *testing.T) {
 	var failMu sync.Mutex
 	var attempts []result
 	var group sync.WaitGroup
-	for i := range 12 {
-		group.Go(func() {
-			r := invoke(8090+i%2, "POST", "/api/v1/session", "bob", "wrong fixture passphrase", "", origin, "198.51.100."+strconv.Itoa(i+1), "")
-			failMu.Lock()
-			attempts = append(attempts, r)
-			failMu.Unlock()
-		})
+	// Exercise the two verifier slots and the shared rolling budget below
+	// the separately qualified eight-connection Unix socket limit.
+	for wave := range 2 {
+		for i := range 6 {
+			group.Go(func() {
+				r := invoke(8090+i%2, "POST", "/api/v1/session", "bob", "wrong fixture passphrase", "", origin, "198.51.100."+strconv.Itoa(wave*6+i+1), "")
+				failMu.Lock()
+				attempts = append(attempts, r)
+				failMu.Unlock()
+			})
+		}
+		group.Wait()
 	}
-	group.Wait()
 	var admitted int
 	for _, r := range attempts {
 		if r.status == 401 && r.err == nil {
@@ -181,6 +185,39 @@ with socket.socket(socket.AF_UNIX) as conn:
 	if err := outsider.Run(); err != nil {
 		t.Fatal("could not establish kernel rejection of unauthorized UID", err)
 	}
+	capacity := exec.CommandContext(ctx, "sudo", "python3", "-c", `
+import contextlib, os, socket, sys
+os.setgroups([65530])
+os.setgid(int(sys.argv[2]))
+os.setuid(int(sys.argv[1]))
+with contextlib.ExitStack() as stack:
+    for _ in range(8):
+        peer = stack.enter_context(socket.socket(socket.AF_UNIX))
+        peer.settimeout(0.5)
+        peer.connect(sys.argv[3])
+    with socket.socket(socket.AF_UNIX) as excess:
+        excess.settimeout(0.5)
+        excess.connect(sys.argv[3])
+        try:
+            if excess.recv(1) != b'':
+                raise SystemExit('extra login socket returned data')
+        except ConnectionResetError:
+            pass
+    # The older sockets must still be open. A listener failure is not a
+    # passing overload result.
+    peer.settimeout(0.05)
+    try:
+        peer.recv(1)
+    except TimeoutError:
+        pass
+    else:
+        raise SystemExit('admitted login socket closed early')
+`, os.Getenv("CAUSALATCH_CONSOLE_UID"), os.Getenv("CAUSALATCH_CONSOLE_GID"), filepath.Join(root, "public", "login.sock"))
+	if out, err := capacity.CombinedOutput(); err != nil {
+		t.Fatalf("login transport capacity probe: %v\n%s", err, out)
+	}
+	assert(session(8091, alice.token), 204)
+	t.Log("the login socket rejected its ninth connection while an admitted connection and session remained usable")
 	for _, service := range []string{"auth", "console", "console-replica"} {
 		out, err := exec.CommandContext(ctx, "docker", "logs", "causalatch-durable-"+service+"-1").CombinedOutput()
 		if err != nil {
