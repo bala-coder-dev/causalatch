@@ -22,8 +22,8 @@ docker compose -f compose.durable.yaml -f compose.console.durable.yaml up -d --b
 A host administrator provisions an individual operator using a protected standard input. Disable shell tracing and use a password manager or a no-echo terminal prompt feeding standard input. Never put passwords in command arguments or Compose environment settings.
 
 ```sh
-docker compose -f compose.durable.yaml -f compose.console.durable.yaml \
-  exec -T -u 0 auth /causalatch operator-auth create -name alice < /protected/secret-input
+sudo /trusted/bin/causalatch operator-auth create \
+  -admin "$CAUSALATCH_AUTH_ROOT/admin" -name alice < /protected/secret-input
 ```
 
 Use the same command with `rotate`, `disable`, or `revoke`. Rotate requires protected standard input. Disable and revoke require no password input. Sessions are invalidated by an account revision change. The operator role grants read-only investigation access. Administrative authorization is the kernel-verified root principal on a separate socket. Use host access auditing for individual administrator attribution.

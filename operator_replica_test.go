@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -154,7 +155,8 @@ func TestOperatorAuthReplicaQualification(t *testing.T) {
 	slices.Sort(timings)
 	t.Logf("session request under shared authority p50=%s p95=%s p99=%s; login samples=%s,%s",
 		timings[15], timings[30], timings[31], alice.took, bob.took)
-	admin := exec.CommandContext(ctx, "docker", "exec", "-u", "0", "causalatch-durable-auth-1", "/causalatch", "operator-auth", "revoke", "-name", "bob")
+	root := os.Getenv("CAUSALATCH_AUTH_ROOT")
+	admin := exec.CommandContext(ctx, "sudo", filepath.Join(filepath.Dir(root), "operator-admin"), "operator-auth", "revoke", "-admin", filepath.Join(root, "admin"), "-name", "bob")
 	if err := admin.Run(); err != nil {
 		t.Fatal("admin revocation failed", err)
 	}

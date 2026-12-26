@@ -6,6 +6,7 @@ case "$1" in
         : "${CAUSALATCH_AUTH_ROOT:?}" "${CAUSALATCH_AUTH_ANCHOR_DIR:?}"
         sudo install -d -o 65531 -g 65531 -m 0700 "$CAUSALATCH_AUTH_ROOT/state" "$CAUSALATCH_AUTH_ROOT/admin" "$CAUSALATCH_AUTH_ANCHOR_DIR"
         sudo install -d -o 65531 -g 65530 -m 0750 "$CAUSALATCH_AUTH_ROOT/public"
+        go build -o "$(dirname "$CAUSALATCH_AUTH_ROOT")/operator-admin" .
         ;;
     init)
         shift
@@ -14,6 +15,7 @@ case "$1" in
     provision)
         shift
         : "${CAUSALATCH_CONSOLE_PASSWORD:?}"
+        admin="$(dirname "$CAUSALATCH_AUTH_ROOT")/operator-admin"
         for attempt in $(seq 1 30); do
             if docker compose "$@" exec -T auth test -S /auth-admin/admin.sock; then
                 break
@@ -21,10 +23,10 @@ case "$1" in
             sleep 1
         done
         printf '%s' "$CAUSALATCH_CONSOLE_PASSWORD" |
-            docker compose "$@" exec -T -u 0 auth /causalatch operator-auth create -name alice
+            sudo "$admin" operator-auth create -admin "$CAUSALATCH_AUTH_ROOT/admin" -name alice
         if [ -n "${CAUSALATCH_SECOND_OPERATOR_PASSWORD:-}" ]; then
             printf '%s' "$CAUSALATCH_SECOND_OPERATOR_PASSWORD" |
-                docker compose "$@" exec -T -u 0 auth /causalatch operator-auth create -name bob
+                sudo "$admin" operator-auth create -admin "$CAUSALATCH_AUTH_ROOT/admin" -name bob
         fi
         ;;
     wait)
