@@ -196,6 +196,27 @@ jobs:
           path: ${{ runner.temp }}/phase9-qualification
           if-no-files-found: error
 
+  runtime-format:
+    if: github.ref_name == 'phase-9/production-readiness' || github.head_ref == 'phase-9/production-readiness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Compare CODE-1 against accepted SEC-3 and qualify PERF-1 contention
+        run: python3 deploy/qualify_code1.py --out "$RUNNER_TEMP/code1"
+      - name: Preserve paired benchmark and contention evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase9-code1
+          path: ${{ runner.temp }}/code1
+          if-no-files-found: error
+
   checkpoint:
     if: github.ref_name == 'phase-9/production-readiness' || github.head_ref == 'phase-9/production-readiness'
     runs-on: ubuntu-24.04
