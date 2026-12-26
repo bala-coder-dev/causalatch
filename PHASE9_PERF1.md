@@ -21,3 +21,22 @@ python deploy/qualify_runtime_contention.py --baseline /path/to/baseline --binar
 ```
 
 Targets for this fixture are at least 99% availability and read p95 below 75 ms in every candidate trial. The regression suite also checks concurrent reads during a paused simulation, read and write cancellation, `503` without a validator under a held bbolt lock, later recovery, fence rejection of new simulation, checkpoint drain and reconciliation serialization. The 300 ms lock budget bounds the ordinary lock wait. It is not a guarantee on kernel I/O or transaction commit duration.
+
+## Results
+
+The candidate was `24f74b39d7c2af0893f89d4aebcb10af312c9e08`. The local comparison used Windows/amd64, Go 1.27.5 and three paired trials per workload. Latencies, throughput, and writer duration below are medians of trial summaries. Availability shows the observed trial range. The harness includes unsuccessful reads in latency percentiles and checks the evidence body on successful responses.
+
+| Workload | Revision | Read availability | Read p50 / p95 / p99 | Reads/s | Writer p50 | `503` count |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| One simulation | Baseline | 86.05–86.67% | 2.44 / 271.72 / 286.60 ms | 43.50 | 1,182.67 ms | 36 |
+| One simulation | Candidate | 100% | 2.24 / 18.66 / 57.11 ms | 87.00 | 1,375.72 ms | 0 |
+| Sustained 12 seconds | Baseline | 12.72–17.24% | 254.13 / 274.21 / 285.35 ms | 14.42 | 1,176.59 ms | 445 |
+| Sustained 12 seconds | Candidate | 99.50–100% | 2.19 / 21.39 / 84.09 ms | 84.25 | 1,354.57 ms | 5 |
+
+The candidate met both read targets in every trial. Short bbolt write transactions still compete with fresh read snapshots. Repeated opens around the existing synced commits add writer cost. In this fixture the sustained run count fell from 11 to 9 per trial, and median writer duration increased by about 15%. Workloads with deliberately prolonged exclusive file locks can still return `503`. The benchmark exercises a single local writer, short synthetic runs and local storage. It does not establish a production service-level guarantee for prolonged overload or slow storage.
+
+An additional 30-second paired run produced 37 successful reads out of 418 on the baseline and 2,597 out of 2,597 on the candidate. Read p95 was 273.49 ms versus 19.95 ms. The writer completed 26 runs on the baseline and 22 on the candidate. The raw local benchmark logs are `data/phase9-perf1/final-paired.jsonl` and `data/phase9-perf1/30s-pair.jsonl` in this workspace.
+
+The checkpoint integration test also verifies that a privileged capture leaves the lifecycle lock owned by the source database user, so normal source recovery can reopen it. Local Go unit tests, formatting, vet, and module verification passed. The runtime contention tests passed eight repeated local runs. The CI performance job passed `go test -race -count=1 ./...` and live regressions. [Performance CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51928956432/job/160553329624) · [Checkpoint evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51928956432/artifacts/17905370094)
+
+Both complete workflows passed on the candidate SHA. The inherited full-scale Phase 9 harness uses comparator `887c134967ffb3c1b349b9812a13cbef6323aa50`. Phase 5 at 10K spans, Phase 7 at 20K spans, and Phase 8 restart during an active read each passed all three pairs, for 18 successful workload runs. [Telemetry CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51928956447) · [Console CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51928956432) · [Full-scale trial evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51928956432/artifacts/17903929378)
