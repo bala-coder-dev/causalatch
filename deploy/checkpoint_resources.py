@@ -14,6 +14,7 @@ from pathlib import Path
 CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}\Z")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
+VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 OWNER_PREFIX = ".checkpoint-operation-"
 DATA_MOUNT = "/var/lib/clickhouse"
 SCRATCH_MOUNTS = (DATA_MOUNT + "/user_files", "/var/log/clickhouse-server")
@@ -105,7 +106,8 @@ def ownership_record(token, kind, image, source):
         require(isinstance(source, dict) and set(source) == set(VOLUME_FIELDS) and
                 all(isinstance(value, str) and value for value in source.values()) and
                 source["Driver"] == "local" and source["Scope"] == "local" and
-                source["Mountpoint"].startswith("/"), "invalid borrowed source volume identity")
+                VOLUME_NAME.fullmatch(source["Name"]) and source["Mountpoint"].startswith("/"),
+                "invalid borrowed source volume identity")
     else:
         require(source is None, "restore must not have a borrowed source volume")
     scratch = "causalatch-checkpoint-scratch-" + token

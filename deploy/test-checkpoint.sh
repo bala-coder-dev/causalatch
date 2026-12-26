@@ -72,28 +72,37 @@ if "${checkpoint[@]}" restore --bundle "$bundle" --catalog "$root/catalog" --bin
   echo 'Unpublished checkpoint was accepted' >&2
   exit 1
 fi
-sudo mkdir -m 0700 "$root/archives/.interrupted"
-sudo python3 - "$root" <<'PY'
+capture_interrupt=$(sudo python3 -B - "$root" "$db" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
+sys.path.insert(0, "deploy")
+import checkpoint
+import checkpoint_resources as resources
 root = Path(sys.argv[1])
-process = subprocess.Popen(
-    [str(root / "causalatch"), "checkpoint-files", "-runtime", str(root / "runtime.db"),
-     "-spool", str(root / "spool/telemetry.db"), "-capture", str(root / "archives/.interrupted")],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-)
-try:
-    assert json.loads(process.stdout.readline())["Spool"]["Identities"] == 3
-finally:
-    process.kill()
-    process.wait()
-assert not (root / "archives/.interrupted/sealed").exists()
-print("Checkpoint process killed after bbolt capture and before publication")
+container = checkpoint.inspect(sys.argv[2])
+name = checkpoint.mounted_store(container, resources.DATA_MOUNT)["Name"]
+source = resources.volume_identity(resources.volume_info(name))
+with resources.new_operation(root / "archives", "backup", container["Image"], source) as op:
+    process = subprocess.Popen(
+        [str(root / "causalatch"), "checkpoint-files", "-runtime", str(root / "runtime.db"),
+         "-spool", str(root / "spool/telemetry.db"), "-capture", str(op.stage)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, **resources.inherited_owner(),
+    )
+    try:
+        assert json.loads(process.stdout.readline())["Spool"]["Identities"] == 3
+    finally:
+        process.kill()
+        process.wait()
+    assert not (op.stage / "sealed").exists()
+    print(op.token)
 PY
-if "${checkpoint[@]}" publish --bundle "$root/archives/.interrupted" --catalog "$root/catalog"; then
+)
+[[ $capture_interrupt =~ ^[0-9a-f]{32}$ ]]
+if "${checkpoint[@]}" publish --bundle "$root/archives/.checkpoint-operation-$capture_interrupt/stage" --catalog "$root/catalog"; then
   echo 'Interrupted capture was published' >&2
   exit 1
 fi
+"${checkpoint[@]}" cleanup --root "$root/archives" --id "$capture_interrupt" --apply | tee "$evidence/interrupted-backup-cleanup.txt"
 "${checkpoint[@]}" publish --bundle "$bundle" --catalog "$root/catalog"
 if "${checkpoint[@]}" publish --bundle "$bundle" --catalog "$root/catalog"; then
   echo 'Existing catalog entry was replaced' >&2
@@ -135,7 +144,7 @@ done
 [ "$(docker exec "$restart" clickhouse-client --query "SELECT uuid FROM system.tables WHERE database='causalatch' AND name='spans'")" = "$original" ]
 [ "$(docker exec "$restart" clickhouse-client --query 'SELECT count() FROM causalatch.spans FINAL')" = 2 ]
 docker stop "$restart"
-docker rm "$restart"
+docker rm -v "$restart"
 
 mkdir -m 0700 "$root/interruptions"
 sudo python3 -B deploy/test-checkpoint-interrupt.py "$bundle" "$root/catalog" "$root/interruptions" "$root/causalatch" \
@@ -243,4 +252,25 @@ assert captured["logical"] == healthy["logical"]
 with (target / "telemetry.db").open("rb") as spool:
     assert hashlib.file_digest(spool, "sha256").hexdigest() == captured["files"]["telemetry.db"]["sha256"]
 print(f'Mismatch preserved for {restored["binding"]["Endpoint"]} and {restored["binding"]["TableUUID"]}')
+PY
+
+sudo python3 -B - "$root" <<'PY' | tee "$evidence/final-resource-accounting.txt"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, "deploy")
+import checkpoint_resources as resources
+root = Path(sys.argv[1])
+counts = {"containers": 0, "scratch_volumes": 0, "staging_directories": 0, "unpublished_warehouse_volumes": 0}
+for name in ("archives", "restored", "interruptions"):
+    for owner in (root / name).glob(resources.OWNER_PREFIX + "*"):
+        token = owner.name.removeprefix(resources.OWNER_PREFIX)
+        with resources.existing_operation(root / name, token) as op:
+            counts["containers"] += len(resources.get("docker", "container", "ls", "--all", "--quiet", "--filter",
+                                                     "label=causalatch.checkpoint.id=" + token).splitlines())
+            counts["scratch_volumes"] += resources.volume_info(op.scratch) is not None
+            counts["staging_directories"] += op.stage.exists()
+            if op.warehouse and not op.final.exists():
+                counts["unpublished_warehouse_volumes"] += resources.volume_info(op.warehouse) is not None
+assert not any(counts.values()), counts
+print(json.dumps(counts, sort_keys=True))
 PY
