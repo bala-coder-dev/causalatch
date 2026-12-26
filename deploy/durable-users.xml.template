@@ -18,7 +18,7 @@
             <password_sha256_hex>READER_SHA256</password_sha256_hex>
             <networks><ip>::/0</ip></networks>
             <grants>
-                <query>GRANT SELECT ON causalatch.spans</query>
+                <query>GRANT SELECT(trace_id, span_id, parent_span_id, run_id, record_id, operation_name, status_code, start_ns, end_ns, links) ON causalatch.spans</query>
             </grants>
         </spool_reader>
     </users>

@@ -215,10 +215,14 @@ esac
 	if err != nil {
 		t.Fatalf("packaged console reader identity check: %v\n%s", err, identity)
 	}
-	if got := sql("SHOW GRANTS FOR spool_reader"); got != "GRANT SELECT ON causalatch.spans TO spool_reader" {
+	if got := sql("SHOW GRANTS FOR spool_reader"); !strings.HasPrefix(got, "GRANT SELECT(") ||
+		!strings.HasSuffix(got, ") ON causalatch.spans TO spool_reader") || strings.Contains(got, "\n") {
 		t.Fatalf("packaged console reader grants: %q", got)
 	}
 	t.Log("authenticated packaged console read authoritative evidence and fresh durable telemetry as spool_reader")
+	t.Run("least_privilege_and_credential_recovery", func(t *testing.T) {
+		qualifyDurableInvestigationAccess(t, run, password, client)
+	})
 }
 
 func TestPublishConsoleLateTelemetry(t *testing.T) {

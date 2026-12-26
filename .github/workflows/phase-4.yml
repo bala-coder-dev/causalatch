@@ -39,6 +39,10 @@ jobs:
       - name: Configure disposable demo
         id: configure
         run: |
+          dir="$RUNNER_TEMP/causalatch-demo-reader"
+          CAUSALATCH_DURABLE_FIXTURES="$dir" sh deploy/test-durable-compose.sh configure
+          echo "CAUSALATCH_CONSOLE_READER_USERS_FILE=$dir/console-reader.xml" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_DURABLE_READER_FILE=$dir/reader" >> "$GITHUB_ENV"
           password=$(openssl rand -hex 24)
           echo "::add-mask::$password"
           echo "CAUSALATCH_CONSOLE_PASSWORD=$password" >> "$GITHUB_ENV"

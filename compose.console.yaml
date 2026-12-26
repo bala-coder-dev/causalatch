@@ -1,4 +1,7 @@
 services:
+  clickhouse:
+    volumes:
+      - ${CAUSALATCH_CONSOLE_READER_USERS_FILE:-./data/console-reader.xml}:/etc/clickhouse-server/users.d/console-reader.xml:ro
   console:
     user: "${CAUSALATCH_CONSOLE_UID:-65532}:${CAUSALATCH_CONSOLE_GID:-65532}"
     build:
@@ -9,7 +12,9 @@ services:
       CAUSALATCH_CONSOLE_PASSWORD: ${CAUSALATCH_CONSOLE_PASSWORD:?Set a console password of at least 16 bytes}
       CAUSALATCH_CONSOLE_ORIGIN: ${CAUSALATCH_CONSOLE_ORIGIN:-http://127.0.0.1:8090}
       CLICKHOUSE_URL: http://clickhouse:8123/
-      CLICKHOUSE_USER: default
+      CLICKHOUSE_USER: spool_reader
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/spool_reader
+    secrets: [spool_reader]
     ports:
       - "127.0.0.1:8090:8090"
     volumes:
@@ -21,3 +26,7 @@ services:
     read_only: true
     mem_limit: 512m
     restart: unless-stopped
+
+secrets:
+  spool_reader:
+    file: ${CAUSALATCH_DURABLE_READER_FILE:?set CAUSALATCH_DURABLE_READER_FILE}

@@ -3,10 +3,6 @@ services:
     extends:
       file: compose.console.yaml
       service: console
-    environment:
-      CLICKHOUSE_USER: spool_reader
-      CLICKHOUSE_PASSWORD_FILE: /run/secrets/spool_reader
-    secrets: [spool_reader]
     networks: [storage, console_access]
     volumes:
       - ${CAUSALATCH_CONSOLE_DATA_DIR:-./data}:/data:ro

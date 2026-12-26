@@ -123,6 +123,8 @@ See [Phase 3 architecture and limits](PHASE3.md) for data ownership and verifica
 
 Start the authenticated console and its Docker dependencies from the repository root. Use a disposable checkout for the synthetic demonstrations if your regular bbolt store contains genuine incidents.
 
+Provision a ClickHouse `spool_reader` user and mount its password as a Compose secret before starting the demo. Set `CAUSALATCH_CONSOLE_READER_USERS_FILE` to the ClickHouse user configuration and `CAUSALATCH_DURABLE_READER_FILE` to the matching secret file. The [least-privilege deployment notes](PHASE9_SEC2.md) show how to generate disposable fixtures on Linux and describe the required grant.
+
 ```powershell
 $env:CAUSALATCH_CONSOLE_PASSWORD = Read-Host 'Choose an operator passphrase, at least 16 bytes' -MaskInput
 $env:CAUSALATCH_DEMO_MANIFEST = Join-Path (Get-Location) 'data/console-demo.json'

@@ -96,7 +96,8 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if !slices.Equal(grants, []string{"GRANT SELECT ON system.tables TO spool_writer", "GRANT SELECT, INSERT ON causalatch.spans TO spool_writer"}) {
 		t.Fatal(grants)
 	}
-	if got := sql("SHOW GRANTS FOR spool_reader"); got != "GRANT SELECT ON causalatch.spans TO spool_reader" {
+	if got := sql("SHOW GRANTS FOR spool_reader"); !strings.HasPrefix(got, "GRANT SELECT(") ||
+		!strings.HasSuffix(got, ") ON causalatch.spans TO spool_reader") || strings.Contains(got, "\n") {
 		t.Fatal(got)
 	}
 	if got := sql("SELECT groupArray(name) FROM (SELECT name FROM system.users ORDER BY name)"); got != "['default','spool_reader','spool_writer']" {

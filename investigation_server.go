@@ -32,12 +32,16 @@ func serveInvestigation(addr, path, webDir string) error {
 		}
 		user := os.Getenv("CLICKHOUSE_USER")
 		password := os.Getenv("CLICKHOUSE_PASSWORD")
+		secretPath := os.Getenv("CLICKHOUSE_PASSWORD_FILE")
+		if webDir != "" && (user != "spool_reader" || secretPath == "") {
+			return errors.New("authenticated investigation requires the spool_reader identity and password file")
+		}
 		client := &http.Client{Timeout: 5 * time.Second}
-		if path := os.Getenv("CLICKHOUSE_PASSWORD_FILE"); path != "" {
+		if secretPath != "" {
 			if user == "" || user == "default" || password != "" || u.RawQuery != "" || u.Fragment != "" {
 				return errors.New("ClickHouse reader password file requires a dedicated user and an endpoint without query or fragment")
 			}
-			file, err := os.Open(path)
+			file, err := os.Open(secretPath)
 			if err != nil {
 				return errors.New("ClickHouse reader password file unavailable")
 			}
