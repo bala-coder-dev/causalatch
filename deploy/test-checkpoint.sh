@@ -63,6 +63,7 @@ checkpoint=(sudo python3 deploy/checkpoint.py)
 /usr/bin/time -v -o "$evidence/backup-time.txt" "${checkpoint[@]}" backup --project "$project" --binary "$root/causalatch" \
   --runtime "$root/runtime.db" --spool "$root/spool/telemetry.db" --root "$root/archives" > "$evidence/backup-path.txt"
 bundle=$(cat "$evidence/backup-path.txt")
+[ "$(stat -c %u "$root/runtime.db.runtime-writer")" = "$(id -u)" ]
 for service in collector normalizer clickhouse; do
   [ "$(docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' "$project-$service-1")" = "false no" ]
 done

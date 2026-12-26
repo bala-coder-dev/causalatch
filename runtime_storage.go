@@ -22,7 +22,15 @@ func lockRuntime(ctx context.Context, path string, budget time.Duration) (*os.Fi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path+".runtime-writer", os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := path + ".runtime-writer"
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if errors.Is(err, os.ErrExist) {
+		file, err = os.OpenFile(lockPath, os.O_RDWR, 0600)
+	} else if err == nil {
+		if err := inheritRuntimeLockOwner(file, path); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
