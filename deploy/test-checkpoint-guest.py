@@ -21,7 +21,7 @@ def main():
         resources.syncdir(root.parent)
         protected = root / "independent-evidence"
         resources.write(protected, b"preserve")
-        with resources.new_operation(root, "restore") as op:
+        with resources.new_operation(root, "restore", "sha256:" + "1" * 64) as op:
             resources.write(op.stage / "runtime.db", b"discardable fixture")
             resources.syncdir(op.stage)
             wait_for_power_cut("CAUSALATCH_GUEST_CUT_checkpoint")

@@ -96,12 +96,13 @@ def child_fault(root, stage, *args):
 
 
 def guard_checks(root):
-    with resources.new_operation(root, "restore") as active:
+    image = checkpoint.image_id(checkpoint.IMAGE)
+    with resources.new_operation(root, "restore", image) as active:
         denied(root, active.token, "operation is active")
         assert active.stage.is_dir()
     assert result(cli(root, active.token, True)) == (0, 0, 1)
 
-    with resources.new_operation(root, "restore") as foreign:
+    with resources.new_operation(root, "restore", image) as foreign:
         resources.run("docker", "volume", "create", "--label", "rel2.fixture=foreign", foreign.warehouse,
                       stdout=subprocess.DEVNULL)
     try:
@@ -111,7 +112,43 @@ def guard_checks(root):
         resources.run("docker", "volume", "rm", foreign.warehouse, stdout=subprocess.DEVNULL)
     assert result(cli(root, foreign.token, True)) == (0, 0, 1)
 
-    with resources.new_operation(root, "restore") as attached:
+    for issue in ("missing-label", "unexpected-label"):
+        with resources.new_operation(root, "restore", image) as labeled:
+            labels = labeled.labels("warehouse")
+            if issue == "missing-label":
+                del labels["causalatch.checkpoint.resource"]
+            else:
+                labels["causalatch.checkpoint.unexpected"] = "foreign"
+            flags = [part for key, value in labels.items() for part in ("--label", f"{key}={value}")]
+            resources.run("docker", "volume", "create", *flags, labeled.warehouse, stdout=subprocess.DEVNULL)
+        try:
+            denied(root, labeled.token, "ownership labels do not match")
+            assert labeled.stage.is_dir() and resources.volume_info(labeled.warehouse)["Labels"] == labels
+        finally:
+            resources.run("docker", "volume", "rm", labeled.warehouse, stdout=subprocess.DEVNULL)
+        assert result(cli(root, labeled.token, True)) == (0, 0, 1)
+
+    for issue in ("wrong-mount", "additional-mount"):
+        with resources.new_operation(root, "restore", image) as mounted:
+            resources.create_volume(mounted, mounted.scratch, "scratch")
+            resources.create_volume(mounted, mounted.warehouse, "warehouse")
+            data = mounted.scratch if issue == "wrong-mount" else mounted.warehouse
+            mounts = [(resources.DATA_MOUNT, data), *((path, mounted.scratch) for path in resources.SCRATCH_MOUNTS)]
+            if issue == "additional-mount":
+                mounts.append(("/unexpected", mounted.scratch))
+            flags = [part for target, source in mounts for part in ("--mount", f"type=volume,source={source},target={target}")]
+            worker = resources.get("docker", "create", "--name", mounted.container, "--network", "none", "--restart", "no",
+                                   "--memory", str(resources.WORKER_MEMORY), *mounted.label_args("worker"), *flags,
+                                   image, *resources.WORKER_COMMAND)
+        try:
+            denied(root, mounted.token, "mount topology does not match")
+            assert resources.inspect_one("container", worker)["Id"] == worker
+            assert mounted.stage.is_dir() and resources.volume_info(mounted.warehouse) is not None
+        finally:
+            resources.run("docker", "rm", worker, stdout=subprocess.DEVNULL)
+        assert result(cli(root, mounted.token, True)) == (0, 2, 1)
+
+    with resources.new_operation(root, "restore", image) as attached:
         resources.create_volume(attached, attached.warehouse, "warehouse")
     holder = resources.get("docker", "create", "--network", "none", "--entrypoint", "/bin/true",
                            "--mount", f"type=volume,source={attached.warehouse},target=/var/lib/clickhouse", checkpoint.IMAGE)
@@ -121,12 +158,12 @@ def guard_checks(root):
     finally:
         resources.run("docker", "rm", "-v", holder, stdout=subprocess.DEVNULL)
     assert result(cli(root, attached.token, True)) == (0, 1, 1)
-    print("active owner, mismatched labels and foreign attachment protected", flush=True)
+    print("active owner, missing and unexpected labels, incorrect and extra mounts, and foreign attachments protected", flush=True)
 
     source = "causalatch-rel2-borrowed-" + uuid.uuid4().hex
     resources.run("docker", "volume", "create", "--label", "rel2.fixture=borrowed", source, stdout=subprocess.DEVNULL)
     try:
-        with resources.new_operation(root, "backup") as abandoned:
+        with resources.new_operation(root, "backup", image, resources.volume_identity(resources.volume_info(source))) as abandoned:
             checkpoint.start_warehouse(abandoned, source)
         assert result(cli(root, abandoned.token, True)) == (1, 1, 1)
         assert resources.volume_info(source)["Labels"]["rel2.fixture"] == "borrowed"

@@ -13,8 +13,10 @@ import time
 import uuid
 from pathlib import Path
 
-from checkpoint_resources import (CHECKPOINT_ID, cleanup, create_volume, encode, get, inherited_owner,
-                                  new_operation, private, remove_scratch, require, run, syncdir, write)
+from checkpoint_resources import (CHECKPOINT_ID, DATA_MOUNT, SCRATCH_MOUNTS, WORKER_COMMAND, WORKER_MEMORY,
+                                  cleanup, create_volume, encode, get, inherited_owner, inspect_source,
+                                  new_operation, private, require, run, stop_warehouse, syncdir, volume_identity,
+                                  volume_info, write)
 
 IMAGE = "clickhouse/clickhouse-server:25.8.15.35"
 VERSION = "25.8.15.35"
@@ -57,14 +59,16 @@ def local_docker():
 
 def start_warehouse(op, volume):
     name = op.container
+    source = inspect_source(op)
+    require(volume == (source["Name"] if source is not None else op.warehouse), "checkpoint warehouse does not match ownership record")
     create_volume(op, op.scratch, "scratch")
     run("docker", "run", "-d", "--name", name, "--network", "none", "--restart", "no",
-        *op.label_args("worker"), "--memory", "2g",
-        "--mount", f"type=volume,source={volume},target=/var/lib/clickhouse",
-        "--mount", f"type=volume,source={op.scratch},target=/var/lib/clickhouse/user_files",
-        "--mount", f"type=volume,source={op.scratch},target=/var/log/clickhouse-server",
+        *op.label_args("worker"), "--memory", str(WORKER_MEMORY),
+        "--mount", f"type=volume,source={volume},target={DATA_MOUNT}",
+        "--mount", f"type=volume,source={op.scratch},target={SCRATCH_MOUNTS[0]}",
+        "--mount", f"type=volume,source={op.scratch},target={SCRATCH_MOUNTS[1]}",
         "-e", "CLICKHOUSE_SKIP_USER_SETUP=1",
-        IMAGE, "--", "--backups.allowed_path=/var/lib/clickhouse/user_files",
+        op.image, *WORKER_COMMAND,
         stdout=subprocess.DEVNULL)
     for _ in range(45):
         try:
@@ -74,13 +78,6 @@ def start_warehouse(op, volume):
             pass
         time.sleep(1)
     raise ValueError("isolated ClickHouse did not become ready at the pinned version")
-
-
-def stop_warehouse(op):
-    name = op.container
-    run("docker", "stop", "--time", "15", name, stdout=subprocess.DEVNULL)
-    run("docker", "rm", name, stdout=subprocess.DEVNULL)
-    remove_scratch(op)
 
 
 def schema(name, expected_uuid):
@@ -130,7 +127,7 @@ def mounted_store(container, dest):
     return matches[0]
 
 
-def fence_source(args, token):
+def fence_source(args, op):
     names = [f"{args.project}-{service}-1" for service in ("collector", "normalizer", "clickhouse")]
     collector, normalizer, warehouse = (inspect(name) for name in names)
     for instance, service in zip((collector, normalizer, warehouse), ("collector", "normalizer", "clickhouse")):
@@ -146,10 +143,11 @@ def fence_source(args, token):
             "source is not using its durable spool")
     volume = mounted_store(warehouse, "/var/lib/clickhouse")
     require(volume["Type"] == "volume", "warehouse must use a named Docker volume")
-    require(warehouse["Image"] == image_id(IMAGE), "source image differs from the pinned ClickHouse image")
+    require(warehouse["Image"] == op.image, "source image differs from the pinned ClickHouse image")
+    require(volume["Name"] == inspect_source(op)["Name"], "source mount differs from the checkpoint ownership record")
     for path in (Path(args.runtime).absolute(), Path(args.spool).absolute()):
         require(stat.S_ISREG(path.lstat().st_mode), "source bbolt path must be a regular file")
-        write(Path(str(path) + FENCE), encode({"checkpoint": token, "source": args.project}))
+        write(Path(str(path) + FENCE), encode({"checkpoint": op.token, "source": args.project}))
         syncdir(path.parent)
     # Disable policies before stopping containers, including after daemon restart.
     run("docker", "update", "--restart=no", *names, stdout=subprocess.DEVNULL)
@@ -172,13 +170,16 @@ def fence_source(args, token):
 
 
 def capture(args):
-    with new_operation(args.root, "backup") as op:
+    source_mount = mounted_store(inspect(f"{args.project}-clickhouse-1"), DATA_MOUNT)
+    require(source_mount["Type"] == "volume", "warehouse must use a named Docker volume")
+    source = volume_identity(volume_info(source_mount["Name"]))
+    with new_operation(args.root, "backup", image_id(IMAGE), source) as op:
         capture_owned(args, op)
 
 
 def capture_owned(args, op):
     stage, token, name = op.stage, op.token, op.container
-    volume, normalizer, endpoint = fence_source(args, token)
+    volume, normalizer, endpoint = fence_source(args, op)
     cmd = [args.binary, "checkpoint-files", "-runtime", args.runtime, "-spool", args.spool,
            "-capture", str(stage)]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **inherited_owner()) as bolts:
@@ -204,7 +205,7 @@ def capture_owned(args, op):
         require(bolts.wait() == 0, "bbolt checkpoint failed")
     manifest = {"format": 1, "id": token, "created_ns": time.time_ns(), "binding": metadata,
                 "normalizer_image": normalizer, "clickhouse_version": VERSION,
-                "clickhouse_image": image_id(IMAGE), "ddl": ddl, "logical": logical,
+                "clickhouse_image": op.image, "ddl": ddl, "logical": logical,
                 "files": {file: digest(stage / file) for file in FILES}}
     write(stage / "manifest.json", encode(manifest))
     write(stage / "sealed", b"")
@@ -262,7 +263,7 @@ def restore(args):
             "original normalizer image unavailable")
     require(TABLE_UUID.fullmatch(original["TableUUID"]) and original["Endpoint"] and type(original["Mismatch"]) is bool,
             "invalid original destination binding")
-    with new_operation(args.root, "restore") as op:
+    with new_operation(args.root, "restore", manifest["clickhouse_image"]) as op:
         restore_owned(args, bundle, manifest, original, op)
 
 
