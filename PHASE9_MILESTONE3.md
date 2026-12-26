@@ -36,6 +36,15 @@ python3 deploy/checkpoint.py restore --binary ./causalatch \
 
 Restore checks the catalog and all component hashes, then stages fenced files under a fresh investigation directory. It opens bbolt strictly read-only, checks database structure and runtime storage keys, and validates the original spool marker, identity ledger, and queue accounting. It never calls the initializing runtime opener. It restores the ClickHouse archive into a precreated, empty table in a fresh isolated volume. The database comparison includes the original table UUID, canonical DDL, and streamed logical rows. It stops the isolated container before publishing `investigation.json`. Treat directories without that file as incomplete. Review or discard them using their unique investigation IDs.
 
+Capture and restore now print an operation ID before allocating evidence or Docker resources. Each ID has a synced ownership record in the private root. Working files stay in that operation's private staging directory until the validated result is published by rename. For an interrupted operation, inspect the reclaim plan before applying it.
+
+```sh
+python3 deploy/checkpoint.py cleanup --root /protected/investigations --id <operation-id>
+python3 deploy/checkpoint.py cleanup --root /protected/investigations --id <operation-id> --apply
+```
+
+Use the capture root for an interrupted backup and the investigation root for an interrupted restore. The cleanup command checks the operation lock, labels, Docker attachments, and whether the result was published. It retains a small ownership record so repeated cleanup is safe. Completed investigations and checkpoint bundles have a separate retention policy. Capture cleanup leaves source fences in place and preserves the borrowed source volume. Operations created by older software have no ownership record and require manual review. See [REL-2 qualification and limits](PHASE9_REL2.md).
+
 A structurally valid spool with a persisted destination mismatch can be captured if the configured endpoint and the source table UUID still match its original binding. The checkpoint and restored spool retain the mismatch flag and binding. Investigation leaves the normalizer and delivery disabled. If the original table is unavailable or has been replaced, full checkpoint capture still fails.
 
 A newer checkpoint in the catalog makes an older bundle stale by default. `--allow-stale` permits investigation of an older checkpoint. Every restore stays fenced. For runtime-only investigation, use the existing authenticated/read-only investigation configuration pointed at the staged runtime file. Use a local isolated ClickHouse reader for the restored warehouse volume. Do not attach a producer or normalizer to the investigation volume.

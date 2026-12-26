@@ -5,13 +5,16 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 import uuid
 from pathlib import Path
+
+from checkpoint_resources import (CHECKPOINT_ID, cleanup, create_volume, encode, get, inherited_owner,
+                                  new_operation, private, remove_scratch, require, run, syncdir, write)
 
 IMAGE = "clickhouse/clickhouse-server:25.8.15.35"
 VERSION = "25.8.15.35"
@@ -19,21 +22,7 @@ TABLE = "causalatch.spans"
 WAREHOUSE = "/var/lib/clickhouse/user_files/checkpoint.zip"
 FENCE = ".checkpoint-fence"
 FILES = ("runtime.db", "telemetry.db", "telemetry.db.initialized", "warehouse.zip")
-CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}\Z")
 TABLE_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def run(*args, **kwargs):
-    return subprocess.run(args, check=True, timeout=600, **kwargs)
-
-
-def get(*args):
-    return run(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
 def inspect(name):
@@ -43,33 +32,6 @@ def inspect(name):
 def sql(name, query):
     return get("docker", "exec", name, "clickhouse-client",
                "--show_table_uuid_in_table_create_query_if_not_nil=1", "--query", query)
-
-
-def syncdir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def write(path, content):
-    with path.open("xb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-
-
-def encode(value):
-    return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
-
-
-def private(path):
-    path = Path(path).absolute()
-    info = path.lstat()
-    require(stat.S_ISDIR(info.st_mode) and info.st_mode & 0o077 == 0,
-            f"expected a private directory: {path}")
-    return path
 
 
 def digest(path):
@@ -93,11 +55,15 @@ def local_docker():
             "checkpoint requires Linux containers")
 
 
-def start_warehouse(name, volume):
+def start_warehouse(op, volume):
+    name = op.container
+    create_volume(op, op.scratch, "scratch")
     run("docker", "run", "-d", "--name", name, "--network", "none", "--restart", "no",
-        "--label", "causalatch.checkpoint=isolated", "--memory", "2g",
+        *op.label_args("worker"), "--memory", "2g",
         "--mount", f"type=volume,source={volume},target=/var/lib/clickhouse",
-        "--volume", "/var/lib/clickhouse/user_files", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1",
+        "--mount", f"type=volume,source={op.scratch},target=/var/lib/clickhouse/user_files",
+        "--mount", f"type=volume,source={op.scratch},target=/var/log/clickhouse-server",
+        "-e", "CLICKHOUSE_SKIP_USER_SETUP=1",
         IMAGE, "--", "--backups.allowed_path=/var/lib/clickhouse/user_files",
         stdout=subprocess.DEVNULL)
     for _ in range(45):
@@ -110,10 +76,11 @@ def start_warehouse(name, volume):
     raise ValueError("isolated ClickHouse did not become ready at the pinned version")
 
 
-def stop_warehouse(name):
+def stop_warehouse(op):
+    name = op.container
     run("docker", "stop", "--time", "15", name, stdout=subprocess.DEVNULL)
-    # Only the disposable container and its anonymous archive scratch go away.
-    run("docker", "rm", "-v", name, stdout=subprocess.DEVNULL)
+    run("docker", "rm", name, stdout=subprocess.DEVNULL)
+    remove_scratch(op)
 
 
 def schema(name, expected_uuid):
@@ -133,13 +100,27 @@ def warehouse_digest(name):
     query = (f"SELECT * FROM {TABLE} FINAL ORDER BY trace_id, span_id FORMAT JSONEachRow")
     accumulator = hashlib.sha256()
     size, rows = 0, 0
+    deadline = time.monotonic() + 600
     with subprocess.Popen(["docker", "exec", name, "clickhouse-client", "--query", query],
-                          stdout=subprocess.PIPE) as proc:
-        while block := proc.stdout.read(1 << 20):
-            accumulator.update(block)
-            size += len(block)
-            rows += block.count(b"\n")
-        require(proc.wait() == 0, "incomplete logical ClickHouse result")
+                          stdout=subprocess.PIPE, **inherited_owner()) as proc:
+        try:
+            with selectors.DefaultSelector() as poll:
+                poll.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0 and poll.select(remaining), "logical ClickHouse result timed out")
+                    block = os.read(proc.stdout.fileno(), 1 << 20)
+                    if not block:
+                        break
+                    accumulator.update(block)
+                    size += len(block)
+                    rows += block.count(b"\n")
+            require(proc.wait(timeout=max(0, deadline - time.monotonic())) == 0,
+                    "incomplete logical ClickHouse result")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     return {"bytes": size, "rows": rows, "sha256": accumulator.hexdigest()}
 
 
@@ -191,20 +172,22 @@ def fence_source(args, token):
 
 
 def capture(args):
-    root = private(args.root)
-    token = uuid.uuid4().hex
-    stage = Path(tempfile.mkdtemp(prefix=".capture-", dir=root))
+    with new_operation(args.root, "backup") as op:
+        capture_owned(args, op)
+
+
+def capture_owned(args, op):
+    stage, token, name = op.stage, op.token, op.container
     volume, normalizer, endpoint = fence_source(args, token)
-    name = "causalatch-backup-" + token
     cmd = [args.binary, "checkpoint-files", "-runtime", args.runtime, "-spool", args.spool,
            "-capture", str(stage)]
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as bolts:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **inherited_owner()) as bolts:
         try:
             metadata = json.loads(bolts.stdout.readline())
             require(metadata["Spool"]["Endpoint"] == endpoint,
                     "source endpoint differs from the original spool binding")
             write(stage / "telemetry.db.initialized", b"")
-            start_warehouse(name, volume)
+            start_warehouse(op, volume)
             try:
                 ddl = schema(name, metadata["Spool"]["TableUUID"])
                 logical = warehouse_digest(name)
@@ -215,7 +198,7 @@ def capture(args):
                     os.fsync(out.fileno())
                 require(warehouse_digest(name) == logical, "source rows changed during capture")
             finally:
-                stop_warehouse(name)
+                stop_warehouse(op)
         finally:
             bolts.stdin.close()
         require(bolts.wait() == 0, "bbolt checkpoint failed")
@@ -224,15 +207,9 @@ def capture(args):
                 "clickhouse_image": image_id(IMAGE), "ddl": ddl, "logical": logical,
                 "files": {file: digest(stage / file) for file in FILES}}
     write(stage / "manifest.json", encode(manifest))
-    final = root / token
-    final.mkdir(mode=0o700)
-    for file in (*FILES, "manifest.json"):
-        (stage / file).rename(final / file)
-    write(final / "sealed", b"")
-    syncdir(final)
-    syncdir(root)
-    stage.rmdir()
-    print(final)
+    write(stage / "sealed", b"")
+    op.publish()
+    print(op.final)
 
 
 def sealed(path):
@@ -285,10 +262,12 @@ def restore(args):
             "original normalizer image unavailable")
     require(TABLE_UUID.fullmatch(original["TableUUID"]) and original["Endpoint"] and type(original["Mismatch"]) is bool,
             "invalid original destination binding")
-    root = private(args.root)
-    token = uuid.uuid4().hex
-    target = root / ("investigation-" + token)
-    target.mkdir(mode=0o700)
+    with new_operation(args.root, "restore") as op:
+        restore_owned(args, bundle, manifest, original, op)
+
+
+def restore_owned(args, bundle, manifest, original, op):
+    target, name, volume = op.stage, op.container, op.warehouse
     for file in ("runtime.db", "telemetry.db"):
         write(target / (file + FENCE), encode({"checkpoint": bundle.name, "mode": "investigation"}))
     syncdir(target)
@@ -303,10 +282,8 @@ def restore(args):
     metadata = json.loads(get(args.binary, "checkpoint-files", "-runtime", str(target / "runtime.db"),
                               "-spool", str(target / "telemetry.db")))
     require(metadata == manifest["binding"], "restored bbolt checkpoints differ from manifest")
-    name = "causalatch-restore-" + token
-    volume = "causalatch-investigation-" + token
-    run("docker", "volume", "create", "--label", "causalatch.checkpoint=investigation", volume, stdout=subprocess.DEVNULL)
-    start_warehouse(name, volume)
+    create_volume(op, volume, "warehouse")
+    start_warehouse(op, volume)
     try:
         sql(name, "CREATE DATABASE causalatch ENGINE=Atomic")
         # Use the authenticated DDL and ask the server to compare it with the
@@ -321,12 +298,11 @@ def restore(args):
         require(schema(name, original["TableUUID"]) == manifest["ddl"], "restored destination changed")
         require(warehouse_digest(name) == manifest["logical"], "restored logical rows differ")
     finally:
-        stop_warehouse(name)
+        stop_warehouse(op)
     write(target / "investigation.json", encode({"mode": "investigation-only", "checkpoint": bundle.name,
                                                  "warehouse_volume": volume, "binding": original}))
-    syncdir(target)
-    syncdir(root)
-    print(target)
+    op.publish()
+    print(op.final)
 
 
 def main():
@@ -345,13 +321,17 @@ def main():
         if mode == "restore":
             command.add_argument("--allow-stale", action="store_true")
     commands.add_parser("activate", help="report writable activation support")
+    clean = commands.add_parser("cleanup", help="inspect or reclaim one interrupted checkpoint operation")
+    clean.add_argument("--root", required=True)
+    clean.add_argument("--id", required=True)
+    clean.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.operation == "activate":
         parser.error("writable promotion unsupported: this workflow cannot prove exclusive source and producer ownership")
     try:
         if args.operation != "publish":
             local_docker()
-        {"backup": capture, "restore": restore, "publish": publish}[args.operation](args)
+        {"backup": capture, "restore": restore, "publish": publish, "cleanup": cleanup}[args.operation](args)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
         parser.exit(1, f"checkpoint: {err}\n")
 

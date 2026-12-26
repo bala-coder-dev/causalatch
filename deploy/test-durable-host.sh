@@ -9,7 +9,13 @@ mkdir -p "$work/root/bin" "$work/root/dev" "$work/root/proc" "$work/root/sys" "$
 cp /bin/busybox.static "$work/root/bin/busybox"
 ln -s busybox "$work/root/bin/sh"
 cp -r /lib/modules "$work/root/lib/"
-CGO_ENABLED=0 go test -c -o "$work/root/spool-test" ./internal/telemetry
+if [ "${1:-}" = checkpoint ]; then
+    apk --root "$work/root" --initdb --no-cache --no-scripts \
+        --repositories-file /etc/apk/repositories --keys-dir /etc/apk/keys add python3 >/dev/null
+    cp deploy/checkpoint_resources.py deploy/test-checkpoint-guest.py "$work/root/"
+else
+    CGO_ENABLED=0 go test -c -o "$work/root/spool-test" ./internal/telemetry
+fi
 
 cat > "$work/root/init" <<'EOF'
 #!/bin/sh
@@ -35,7 +41,10 @@ if [ ! -d /disk/spool ]; then
     $bb mkdir -m 700 /disk/spool
     $bb sync
 fi
-/spool-test -test.v -test.run='^TestDurable(GuestPowerLoss|DedicatedFilesystemQuota)$'
+case "$CAUSALATCH_GUEST_STAGE" in
+    checkpoint-*) /usr/bin/python3 -B /test-checkpoint-guest.py ;;
+    *) /spool-test -test.v -test.run='^TestDurable(GuestPowerLoss|DedicatedFilesystemQuota)$' ;;
+esac
 $bb poweroff -f
 EOF
 chmod 0755 "$work/root/init"
@@ -52,9 +61,9 @@ boot() {
     for second in $(seq 1 90); do
         if grep -q "^$receipt" "$log"; then
             case "$stage" in
-                before|after) kill -KILL "$guest" ;;
+                before|after|checkpoint-interrupt|checkpoint-cleanup) kill -KILL "$guest" ;;
             esac
-            wait "$guest" || case "$stage" in before|after) : ;; *) cat "$log"; return 1 ;; esac
+            wait "$guest" || case "$stage" in before|after|checkpoint-interrupt|checkpoint-cleanup) : ;; *) cat "$log"; return 1 ;; esac
             grep "^$receipt" "$log"
             return 0
         fi
@@ -68,6 +77,16 @@ boot() {
     cat "$log"
     return 1
 }
+
+if [ "${1:-}" = checkpoint ]; then
+    disk="$work/checkpoint.img"
+    truncate -s 128M "$disk"
+    mkfs.ext4 -q -F "$disk"
+    boot checkpoint-interrupt "$disk" CAUSALATCH_GUEST_CUT_checkpoint
+    boot checkpoint-cleanup "$disk" CAUSALATCH_GUEST_CUT_checkpoint-cleanup
+    boot checkpoint-recover "$disk" CAUSALATCH_GUEST_OK_checkpoint-recover
+    exit 0
+fi
 
 if [ "${1:-}" != quota ]; then
     for stage in before after; do

@@ -177,7 +177,13 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Qualify full checkpoint and isolated restore
-        run: CHECKPOINT_TEST_OUTPUT="$RUNNER_TEMP/checkpoint-evidence" bash deploy/test-checkpoint.sh
+        run: |
+          python3 -B -m unittest discover -s deploy -p test_checkpoint_resources.py
+          CHECKPOINT_TEST_OUTPUT="$RUNNER_TEMP/checkpoint-evidence" bash deploy/test-checkpoint.sh
+      - name: Reboot Linux guest during checkpoint and cleanup
+        run: |
+          docker run --rm --mount "type=bind,source=$PWD,target=/src,readonly" -w /src golang:1.27.5-alpine \
+            sh deploy/test-durable-host.sh checkpoint | tee "$RUNNER_TEMP/checkpoint-evidence/linux-guest.txt"
       - name: Retain checkpoint evidence
         if: always()
         uses: actions/upload-artifact@v4

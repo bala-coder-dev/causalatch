@@ -137,28 +137,9 @@ done
 docker stop "$restart"
 docker rm "$restart"
 
-# Terminate a real staging process after the files are staged, before it can
-# launch the warehouse or write the investigation completion record.
-sudo python3 - "$bundle" "$root/catalog" "$root/restored" "$root/causalatch" <<'PY'
-import importlib.util, os, sys
-from types import SimpleNamespace
-spec = importlib.util.spec_from_file_location("checkpoint", "deploy/checkpoint.py")
-checkpoint = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(checkpoint)
-bundle, catalog, root, binary = sys.argv[1:]
-child = os.fork()
-if child == 0:
-    original = checkpoint.get
-    def interrupt(*args):
-        if args[1] == "checkpoint-files":
-            os._exit(47)
-        return original(*args)
-    checkpoint.get = interrupt
-    checkpoint.restore(SimpleNamespace(bundle=bundle, catalog=catalog, root=root, binary=binary, allow_stale=False))
-    os._exit(1)
-_, status = os.waitpid(child, 0)
-assert os.waitstatus_to_exitcode(status) == 47
-PY
+mkdir -m 0700 "$root/interruptions"
+sudo python3 -B deploy/test-checkpoint-interrupt.py "$bundle" "$root/catalog" "$root/interruptions" "$root/causalatch" \
+  | tee "$evidence/interruption-accounting.txt"
 
 variant() {
   sudo python3 - "$bundle" "$1" <<'PY'
@@ -192,6 +173,11 @@ for mode in stale uuid schema; do
   if "${checkpoint[@]}" restore "${options[@]}" --bundle "$changed" --catalog "$root/catalog" --binary "$root/causalatch" --root "$root/restored" > "$evidence/$mode.log" 2>&1; then
     echo "Restore accepted $mode checkpoint" >&2
     exit 1
+  fi
+  if [ "$mode" != stale ]; then
+    operation=$(sed -n 's/^checkpoint restore operation \([0-9a-f]\{32\}\)$/\1/p' "$evidence/$mode.log")
+    [[ $operation =~ ^[0-9a-f]{32}$ ]]
+    "${checkpoint[@]}" cleanup --root "$root/restored" --id "$operation" --apply | tee -a "$evidence/rejected-restore-cleanup.txt"
   fi
 done
 grep -q 'stale checkpoint' "$evidence/stale.log"
