@@ -32,14 +32,31 @@ class CheckpointResourcesTest(unittest.TestCase):
 
     def test_stage_cleanup_is_explicit_and_repeatable(self):
         with resources.new_operation(self.root, "backup") as op:
-            resources.write(op.stage / "fixture", b"temporary evidence")
+            resources.write(op.stage / "runtime.db", b"temporary evidence")
         with patch.object(resources, "get", return_value=""):
             with resources.existing_operation(self.root, op.token) as op:
                 self.assertEqual(resources.reclaim(op, False)["staging_directories"], 1)
-                self.assertTrue((op.stage / "fixture").exists())
+                self.assertTrue((op.stage / "runtime.db").exists())
                 self.assertEqual(resources.reclaim(op, True)["staging_directories"], 1)
                 self.assertEqual(resources.reclaim(op, True)["staging_directories"], 0)
         self.assertTrue((op.directory / "owner.json").is_file())
+
+    def test_unexpected_files_and_active_staging_readers_are_protected(self):
+        import fcntl
+
+        with resources.new_operation(self.root, "restore") as op:
+            resources.write(op.stage / "runtime.db", b"temporary evidence")
+            resources.write(op.stage / "unrelated", b"preserve")
+        with resources.existing_operation(self.root, op.token) as op:
+            with self.assertRaisesRegex(ValueError, "unexpected file"):
+                resources.reclaim(op, True)
+            self.assertEqual((op.stage / "unrelated").read_bytes(), b"preserve")
+            (op.stage / "unrelated").unlink()
+            with (op.stage / "runtime.db").open("rb") as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH)
+                with self.assertRaisesRegex(ValueError, "file is in use"):
+                    resources.reclaim(op, True)
+            self.assertTrue((op.stage / "runtime.db").exists())
 
     def test_child_retains_ownership_after_parent_closes(self):
         with resources.new_operation(self.root, "restore") as op:

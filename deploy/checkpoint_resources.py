@@ -1,11 +1,10 @@
 """Durable ownership and explicit reclamation for local checkpoints."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -14,6 +13,8 @@ from pathlib import Path
 
 CHECKPOINT_ID = re.compile(r"[0-9a-f]{32}\Z")
 OWNER_PREFIX = ".checkpoint-operation-"
+STAGED_FILES = {"runtime.db", "telemetry.db", "telemetry.db.initialized", "warehouse.zip", "manifest.json", "sealed",
+                "investigation.json", "runtime.db.checkpoint-fence", "telemetry.db.checkpoint-fence"}
 owner_fd = ContextVar("checkpoint_owner_fd", default=None)
 
 
@@ -167,15 +168,32 @@ def remove_scratch(op):
 
 
 def reclaim(op, apply):
+    import fcntl
+
     # A result at the public path is preserved even when its marker is
     # malformed or an operator has another process reading it.
     require(not os.path.lexists(op.final), "checkpoint result exists; cleanup will not remove it")
-    if os.path.lexists(op.stage):
-        private(op.stage)
-        require(shutil.rmtree.avoids_symlink_attacks, "secure staging cleanup is unavailable")
-        staged = 1
-    else:
-        staged = 0
+    with ExitStack() as files:
+        staged = None
+        if os.path.lexists(op.stage):
+            private(op.stage)
+            require(not op.stage.is_mount(), "checkpoint stage is mounted")
+            staged = list(op.stage.iterdir())
+            for path in staged:
+                info = path.lstat()
+                require(path.name in STAGED_FILES and stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                        "checkpoint stage contains an unexpected file")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                stream = files.enter_context(os.fdopen(fd, "rb"))
+                require(os.path.samestat(info, os.fstat(fd)), "checkpoint staging file was replaced")
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as err:
+                    raise ValueError("checkpoint staging file is in use") from err
+        return reclaim_resources(op, apply, staged)
+
+
+def reclaim_resources(op, apply, staged):
 
     containers = get("docker", "container", "ls", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}}",
                      "--filter", "name=" + op.container).splitlines()
@@ -213,11 +231,13 @@ def reclaim(op, apply):
             run("docker", "rm", container_id, stdout=subprocess.DEVNULL)
         for volume in volumes:
             run("docker", "volume", "rm", volume, stdout=subprocess.DEVNULL)
-        if staged:
-            shutil.rmtree(op.stage)
+        if staged is not None:
+            for path in staged:
+                path.unlink()
+            op.stage.rmdir()
             syncdir(op.directory)
     return {"id": op.token, "applied": apply, "containers": int(container_id is not None),
-            "volumes": len(volumes), "staging_directories": staged}
+            "volumes": len(volumes), "staging_directories": int(staged is not None)}
 
 
 def cleanup(args):
