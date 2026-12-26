@@ -194,9 +194,26 @@ func TestDurableComposeInvestigation(t *testing.T) {
 		}
 		return strings.TrimSpace(string(result))
 	}
-	sql("SYSTEM FLUSH LOGS")
-	if got := sql("SELECT DISTINCT user FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE 'SELECT trace_id,span_id,%arrayStringConcat%' AND query NOT LIKE '%system.query_log%'"); got != "spool_reader" {
-		t.Fatalf("packaged console query identity: %q", got)
+	const container = "causalatch-durable-console-1"
+	// Confirm the running service has the reader identity and only its
+	// reader credential. A request from the same container without those
+	// credentials must fail, even though the API read succeeded above.
+	identity, err := exec.CommandContext(ctx, "docker", "exec", container, "sh", "-ec", `
+test "$CLICKHOUSE_USER" = spool_reader
+test "$CLICKHOUSE_PASSWORD_FILE" = /run/secrets/spool_reader
+test -r "$CLICKHOUSE_PASSWORD_FILE"
+test -z "${CLICKHOUSE_PASSWORD:-}"
+test ! -e /run/secrets/spool_writer
+if output=$(wget -S -O /dev/null "$CLICKHOUSE_URL?query=SELECT%20currentUser()" 2>&1); then
+  exit 1
+fi
+case "$output" in
+  *401*|*403*) ;;
+  *) printf '%s\n' "$output"; exit 1 ;;
+esac
+`).CombinedOutput()
+	if err != nil {
+		t.Fatalf("packaged console reader identity check: %v\n%s", err, identity)
 	}
 	if got := sql("SHOW GRANTS FOR spool_reader"); got != "GRANT SELECT ON causalatch.spans TO spool_reader" {
 		t.Fatalf("packaged console reader grants: %q", got)
