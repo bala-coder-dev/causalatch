@@ -12,8 +12,6 @@ import (
 // Each investigation reads a fresh read-only bbolt snapshot.
 type incidentReader struct{ path string }
 
-const runtimeEvidenceBytes = 8 << 20
-
 func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) error {
 	db, err := openRuntimeBolt(ctx, r.path, runtimeReadBudget, bolt.Options{ReadOnly: true})
 	if err != nil {
