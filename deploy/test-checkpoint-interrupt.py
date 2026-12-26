@@ -128,7 +128,7 @@ def guard_checks(root):
             resources.run("docker", "volume", "rm", labeled.warehouse, stdout=subprocess.DEVNULL)
         assert result(cli(root, labeled.token, True)) == (0, 0, 1)
 
-    for issue in ("wrong-mount", "additional-mount"):
+    for issue in ("wrong-mount", "additional-mount", "unexpected-config"):
         with resources.new_operation(root, "restore", image) as mounted:
             resources.create_volume(mounted, mounted.scratch, "scratch")
             resources.create_volume(mounted, mounted.warehouse, "warehouse")
@@ -137,11 +137,14 @@ def guard_checks(root):
             if issue == "additional-mount":
                 mounts.append(("/unexpected", mounted.scratch))
             flags = [part for target, source in mounts for part in ("--mount", f"type=volume,source={source},target={target}")]
+            skip_user_setup = "0" if issue == "unexpected-config" else "1"
             worker = resources.get("docker", "create", "--name", mounted.container, "--network", "none", "--restart", "no",
                                    "--memory", str(resources.WORKER_MEMORY), *mounted.label_args("worker"), *flags,
+                                   "-e", f"CLICKHOUSE_SKIP_USER_SETUP={skip_user_setup}",
                                    image, *resources.WORKER_COMMAND)
         try:
-            denied(root, mounted.token, "mount topology does not match")
+            reason = "image or command does not match" if issue == "unexpected-config" else "mount topology does not match"
+            denied(root, mounted.token, reason)
             assert resources.inspect_one("container", worker)["Id"] == worker
             assert mounted.stage.is_dir() and resources.volume_info(mounted.warehouse) is not None
         finally:
@@ -158,7 +161,7 @@ def guard_checks(root):
     finally:
         resources.run("docker", "rm", "-v", holder, stdout=subprocess.DEVNULL)
     assert result(cli(root, attached.token, True)) == (0, 1, 1)
-    print("active owner, missing and unexpected labels, incorrect and extra mounts, and foreign attachments protected", flush=True)
+    print("active owner, missing and unexpected labels, incorrect and extra mounts, unexpected worker configuration, and foreign attachments protected", flush=True)
 
     source = "causalatch-rel2-borrowed-" + uuid.uuid4().hex
     resources.run("docker", "volume", "create", "--label", "rel2.fixture=borrowed", source, stdout=subprocess.DEVNULL)
