@@ -102,12 +102,11 @@ func inspectReconciliation(ctx context.Context, tx *bolt.Tx, result *reconciliat
 	if err := ctx.Err(); err != nil {
 		return evidence, proof, err
 	}
-	for _, name := range [][]byte{recordsBucket, ticketsBucket, runsBucket, conflictsBucket} {
-		if tx.Bucket(name) == nil {
-			return evidence, proof, errors.New("incomplete runtime evidence database")
-		}
+	format, err := inspectRuntimeFormat(tx, strictRuntimeFormat)
+	if err != nil {
+		return evidence, proof, err
 	}
-	evidence, err = readRuntimeEvidence(ctx, tx, result.RunID, remainingBytes)
+	evidence, err = format.evidence(ctx, result.RunID, remainingBytes)
 	if errors.Is(err, replay.ErrNotFound) {
 		result.Reason = "run_not_found"
 		return evidence, proof, nil
@@ -134,7 +133,7 @@ func inspectReconciliation(ctx context.Context, tx *bolt.Tx, result *reconciliat
 			}
 		}
 	}
-	// readRuntimeEvidence rejects nested buckets, and the shared proof rejects
+	// The format reader rejects nested buckets, and the shared proof rejects
 	// every occupied canonical key before permitting the append.
 	return evidence, proof, ctx.Err()
 }

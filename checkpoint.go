@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -114,28 +113,33 @@ func openCheckpointDB(path string) (*bolt.DB, error) {
 }
 
 func validateCheckpointRuntime(tx *bolt.Tx) error {
-	for _, name := range [][]byte{recordsBucket, runsBucket, ticketsBucket, conflictsBucket} {
-		if tx.Bucket(name) == nil {
-			return fmt.Errorf("runtime checkpoint missing bucket %s", name)
-		}
+	format, err := inspectRuntimeFormat(tx, strictRuntimeFormat)
+	if err != nil {
+		return err
 	}
-	records := tx.Bucket(recordsBucket)
-	tickets := tx.Bucket(ticketsBucket)
-	if err := tickets.ForEach(func(key, value []byte) error {
-		if len(value) != 1 || value[0] == 0 || records.Bucket(key) == nil {
-			return errors.New("invalid runtime ticket storage")
+	if err := format.tickets.ForEach(func(key, value []byte) error {
+		if _, err := decodeRuntimeTicket(value); err != nil {
+			return err
+		}
+		if format.records.Bucket(key) == nil {
+			return malformedRuntime("checkpoint ticket without a records bucket")
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	return records.ForEach(func(key, value []byte) error {
+	return format.records.ForEach(func(key, value []byte) error {
 		if value != nil || !replay.ValidID(string(key), 16) {
-			return errors.New("invalid runtime run storage")
+			return malformedRuntime("invalid checkpoint run entry")
 		}
 		// Missing or conflicting proof is legitimate evidence. Validate its
 		// encoding and identity without interpreting or repairing the outcome.
-		_, err := readRuntimeEvidence(context.Background(), tx, string(key), nil)
+		id := string(key)
+		run, err := format.run(id)
+		if err != nil {
+			return err
+		}
+		_, err = run.scan(context.Background(), id, true, nil)
 		return err
 	})
 }

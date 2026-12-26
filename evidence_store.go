@@ -41,13 +41,6 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 	return result, nil
 }
 
-func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string, remainingBytes *int) (replay.RuntimeEvidence, error) {
-	format, err := inspectRuntimeFormat(tx, liveRuntimeFormat)
-	if err != nil {
-		return replay.RuntimeEvidence{}, err
-	}
-	return format.evidence(ctx, run, remainingBytes)
-}
 func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]string, error) {
 	page, err := r.runPage(ctx, after, limit, false)
 	return page.IDs, err

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -88,5 +89,61 @@ func TestCheckpointRestoredRuntime(t *testing.T) {
 		if dispatches != 1 {
 			t.Fatal("restore changed dispatch evidence")
 		}
+	}
+}
+
+func TestStrictRuntimeConsumersShareFormatWithoutPromotingUnknown(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*bolt.Tx) error
+		want   error
+	}{
+		{"missing legacy runs bucket", func(tx *bolt.Tx) error { return tx.DeleteBucket(runsBucket) }, replay.ErrUnavailable},
+		{"malformed ticket", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Put([]byte(reconcileRun), []byte{1, 2}) }, replay.ErrUnavailable},
+		{"missing ticket", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Delete([]byte(reconcileRun)) }, nil},
+		{"contradictory version", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Put([]byte(reconcileRun), []byte{9}) }, nil},
+		{"record identity mismatch", func(tx *bolt.Tx) error {
+			b := tx.Bucket(recordsBucket).Bucket([]byte(reconcileRun))
+			return b.Put([]byte("zzz"), []byte(`{"id":"other","run":"`+reconcileRun+`"}`))
+		}, replay.ErrUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, path := reconciliationFixture(t, false, "")
+			if err := db.Update(tc.change); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err = openCheckpointDB(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.View(func(tx *bolt.Tx) error {
+				if err := validateCheckpointRuntime(tx); err != nil {
+					return err
+				}
+				return writeCheckpointBolt(tx, "", "")
+			})
+			if closeErr := db.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("checkpoint error %v, want %v", err, tc.want)
+			}
+			result, err := reconcileExisting(t.Context(), path, reconcileRun, reconcileRequest)
+			if !errors.Is(err, tc.want) || result.Status != reconciliationUnknown {
+				t.Fatalf("reconciliation=%+v error=%v, want UNKNOWN and %v", result, err, tc.want)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("checkpoint or reconciliation changed the file", err)
+			}
+		})
 	}
 }
