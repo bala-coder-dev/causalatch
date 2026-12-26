@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 
 	"causalatch/internal/replay"
 	bolt "go.etcd.io/bbolt"
@@ -12,17 +10,18 @@ import (
 // Each investigation reads a fresh read-only bbolt snapshot.
 type incidentReader struct{ path string }
 
-func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) error {
+func (r incidentReader) view(ctx context.Context, read func(runtimeFormat) error) error {
 	db, err := openRuntimeBolt(ctx, r.path, runtimeReadBudget, bolt.Options{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	if err := db.View(func(tx *bolt.Tx) error {
-		if tx.Bucket(recordsBucket) == nil || tx.Bucket(ticketsBucket) == nil || tx.Bucket(conflictsBucket) == nil {
-			return replay.ErrUnavailable
+		format, err := inspectRuntimeFormat(tx, liveRuntimeFormat)
+		if err != nil {
+			return err
 		}
-		return read(tx)
+		return read(format)
 	}); err != nil {
 		return err
 	}
@@ -31,9 +30,9 @@ func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) err
 
 func (r incidentReader) Incident(ctx context.Context, run string) (replay.RuntimeEvidence, error) {
 	var result replay.RuntimeEvidence
-	err := r.view(ctx, func(tx *bolt.Tx) error {
+	err := r.view(ctx, func(format runtimeFormat) error {
 		var err error
-		result, err = readRuntimeEvidence(ctx, tx, run, nil)
+		result, err = format.evidence(ctx, run, nil)
 		return err
 	})
 	if err != nil {
@@ -42,57 +41,13 @@ func (r incidentReader) Incident(ctx context.Context, run string) (replay.Runtim
 	return result, nil
 }
 
-func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string, remainingBytes *int) (result replay.RuntimeEvidence, err error) {
-	records := tx.Bucket(recordsBucket)
-	if records == nil {
-		return result, replay.ErrNotFound
+func readRuntimeEvidence(ctx context.Context, tx *bolt.Tx, run string, remainingBytes *int) (replay.RuntimeEvidence, error) {
+	format, err := inspectRuntimeFormat(tx, liveRuntimeFormat)
+	if err != nil {
+		return replay.RuntimeEvidence{}, err
 	}
-	bucket := records.Bucket([]byte(run))
-	if bucket == nil {
-		return result, replay.ErrNotFound
-	}
-	if tickets := tx.Bucket(ticketsBucket); tickets != nil {
-		if value := tickets.Get([]byte(run)); len(value) == 1 {
-			version := int(value[0])
-			result.TicketVersion = &version
-		}
-	}
-	if conflicts := tx.Bucket(conflictsBucket); conflicts != nil {
-		result.Conflict = conflicts.Get([]byte(run)) != nil
-	}
-	remaining := runtimeEvidenceBytes
-	err = bucket.ForEach(func(key, data []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		remaining -= len(data)
-		if len(result.Records) >= replay.MaxEvidence || remaining < 0 {
-			return replay.ErrLimit
-		}
-		var row Record
-		if err := json.Unmarshal(data, &row); err != nil {
-			return err
-		}
-		if row.Run != run || row.ID == "" || row.ID != string(key) {
-			return errors.New("runtime record identity does not match its storage key")
-		}
-		const maxLabelBytes = 256
-		if len(row.ID) > maxLabelBytes || len(row.Kind) > maxLabelBytes {
-			return replay.ErrLimit
-		}
-		result.Records = append(result.Records, replay.Record{
-			ID: row.ID, Kind: row.Kind, Parent: row.Parent, Operation: row.Operation, Resource: row.Resource,
-			AtMS: row.At, Sequence: row.Sequence, Failed: row.Failed, Decision: row.Decision, Version: row.Version,
-			DeadlineMS: row.Deadline, ElapsedMS: row.Elapsed, WaitFor: row.WaitFor,
-		})
-		return nil
-	})
-	if remainingBytes != nil {
-		*remainingBytes = remaining
-	}
-	return result, err
+	return format.evidence(ctx, run, remainingBytes)
 }
-
 func (r incidentReader) RunIDs(ctx context.Context, after string, limit int) ([]string, error) {
 	page, err := r.runPage(ctx, after, limit, false)
 	return page.IDs, err
@@ -107,30 +62,35 @@ func (r incidentReader) runPage(ctx context.Context, after string, limit int, wi
 		return replay.RunPage{}, replay.ErrLimit
 	}
 	page := replay.RunPage{IDs: make([]string, 0, limit)}
-	err := r.view(ctx, func(tx *bolt.Tx) error {
-		bucket := tx.Bucket(recordsBucket)
-		cursor := bucket.Cursor()
-		key, _ := cursor.Seek([]byte(after))
+	err := r.view(ctx, func(format runtimeFormat) error {
+		cursor := format.records.Cursor()
+		key, value := cursor.Seek([]byte(after))
 		if string(key) == after && key != nil {
-			key, _ = cursor.Next()
+			key, value = cursor.Next()
 		}
-		for ; key != nil && len(page.IDs) < limit; key, _ = cursor.Next() {
+		for ; key != nil && len(page.IDs) < limit; key, value = cursor.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if id := string(key); replay.ValidID(id, 16) {
+				if value != nil {
+					return malformedRuntime("scalar run entry")
+				}
 				page.IDs = append(page.IDs, id)
 			}
 		}
 		if !withTotal {
 			return nil
 		}
-		for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if !replay.ValidID(string(key), 16) {
 				continue
+			}
+			if value != nil {
+				return malformedRuntime("scalar run entry")
 			}
 			if page.Total == replay.MaxEvidence {
 				page.TotalAtLeast = true
@@ -140,5 +100,8 @@ func (r incidentReader) runPage(ctx context.Context, after string, limit int, wi
 		}
 		return nil
 	})
-	return page, err
+	if err != nil {
+		return replay.RunPage{}, err
+	}
+	return page, nil
 }

@@ -83,7 +83,7 @@ func execute() (result error) {
 			defer func() {
 				db, err := openRuntimeBolt(context.WithoutCancel(ctx), *path, runtimeReadBudget, bolt.Options{ReadOnly: true})
 				if err == nil {
-					if evidence, err := snapshot(db, id); err == nil {
+					if evidence, _, err := readSnapshot(context.WithoutCancel(ctx), db, id, false); err == nil {
 						traceEvidence(ctx, tracer, evidence)
 					}
 					_ = db.Close()
@@ -105,11 +105,7 @@ func execute() (result error) {
 		return err
 	}
 	defer db.Close()
-	version, err := ticketVersion(db, id)
-	if err != nil {
-		return err
-	}
-	replay, err := snapshot(db, id)
+	replay, version, err := readSnapshot(context.Background(), db, id, true)
 	if err != nil {
 		return err
 	}

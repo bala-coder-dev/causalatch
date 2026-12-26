@@ -113,3 +113,25 @@ func (r runtimeRun) scan(ctx context.Context, run string, bounded bool, accept f
 	}
 	return remaining, err
 }
+
+func (f runtimeFormat) evidence(ctx context.Context, id string, remainingBytes *int) (replay.RuntimeEvidence, error) {
+	run, err := f.run(id)
+	if err != nil {
+		return replay.RuntimeEvidence{}, err
+	}
+	result := replay.RuntimeEvidence{TicketVersion: run.ticket, Conflict: run.conflict != nil}
+	remaining, err := run.scan(ctx, id, true, func(row Record) {
+		result.Records = append(result.Records, replay.Record{
+			ID: row.ID, Kind: row.Kind, Parent: row.Parent, Operation: row.Operation, Resource: row.Resource,
+			AtMS: row.At, Sequence: row.Sequence, Failed: row.Failed, Decision: row.Decision, Version: row.Version,
+			DeadlineMS: row.Deadline, ElapsedMS: row.Elapsed, WaitFor: row.WaitFor,
+		})
+	})
+	if err != nil {
+		return replay.RuntimeEvidence{}, err
+	}
+	if remainingBytes != nil {
+		*remainingBytes = remaining
+	}
+	return result, nil
+}

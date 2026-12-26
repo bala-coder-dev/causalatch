@@ -116,31 +116,40 @@ func putRecord(tx *bolt.Tx, row Record) error {
 }
 
 func snapshot(db *bolt.DB, run string) (Snapshot, error) {
-	result := Snapshot{ID: run, Records: []Record{}, Edges: []Edge{}, Warnings: []string{}}
+	result, _, err := readSnapshot(context.Background(), db, run, false)
+	return result, err
+}
+
+func readSnapshot(ctx context.Context, db *bolt.DB, id string, requireTicket bool) (Snapshot, int, error) {
+	result := Snapshot{ID: id, Records: []Record{}, Edges: []Edge{}, Warnings: []string{}}
+	var version int
 	err := db.View(func(tx *bolt.Tx) error {
-		records, conflicts := tx.Bucket(recordsBucket), tx.Bucket(conflictsBucket)
-		if records == nil || conflicts == nil {
-			return errors.New("runtime evidence storage unavailable")
+		format, err := inspectRuntimeFormat(tx, liveRuntimeFormat)
+		if err != nil {
+			return err
 		}
-		bucket := records.Bucket([]byte(run))
-		if bucket == nil {
-			return errors.New("run not found")
+		run, err := format.run(id)
+		if err != nil {
+			return err
 		}
-		if warning := conflicts.Get([]byte(run)); warning != nil {
-			result.Warnings = append(result.Warnings, string(warning))
+		if run.ticket != nil {
+			version = *run.ticket
+		} else if requireTicket {
+			return errors.New("ticket not found")
 		}
-		return bucket.ForEach(func(_, raw []byte) error {
-			var row Record
-			if err := json.Unmarshal(raw, &row); err != nil {
-				return err
-			}
-			result.Records = append(result.Records, row)
-			return nil
-		})
+		if run.conflict != nil {
+			result.Warnings = append(result.Warnings, string(run.conflict))
+		}
+		_, err = run.scan(ctx, id, false, func(row Record) { result.Records = append(result.Records, row) })
+		return err
 	})
 	if err != nil {
-		return result, err
+		return Snapshot{}, 0, err
 	}
+	return projectSnapshot(result), version, nil
+}
+
+func projectSnapshot(result Snapshot) Snapshot {
 	sort.Slice(result.Records, func(i, j int) bool {
 		a, b := result.Records[i], result.Records[j]
 		if a.At != b.At {
@@ -198,5 +207,5 @@ func snapshot(db *bolt.DB, run string) (Snapshot, error) {
 	if missing {
 		result.Warnings = append(result.Warnings, "Some referenced operations are outside this snapshot.")
 	}
-	return result, nil
+	return result
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -245,5 +246,105 @@ func TestComposeInvestigation(t *testing.T) {
 	}
 	if string(first) != string(fetch()) {
 		t.Fatal("replay reordered identical snapshots")
+	}
+}
+
+func TestInvestigationStructuralFailuresNeverReachWarehouse(t *testing.T) {
+	const run = "938123b983c82e9ba30582bf1500a91e"
+	var queries atomic.Int32
+	warehouse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		queries.Add(1)
+		w.Header().Set("X-ClickHouse-Summary", `{"result_rows":"0"}`)
+	}))
+	defer warehouse.Close()
+	changes := []struct {
+		name        string
+		listFailure bool
+		apply       func(*bolt.Tx) error
+	}{
+		{"scalar-run", true, func(tx *bolt.Tx) error {
+			b := tx.Bucket(recordsBucket)
+			if err := b.DeleteBucket([]byte(run)); err != nil {
+				return err
+			}
+			return b.Put([]byte(run), []byte("scalar"))
+		}},
+		{"malformed-ticket", false, func(tx *bolt.Tx) error {
+			return tx.Bucket(ticketsBucket).Put([]byte(run), []byte{})
+		}},
+		{"orphan-ticket", false, func(tx *bolt.Tx) error {
+			return tx.Bucket(recordsBucket).DeleteBucket([]byte(run))
+		}},
+		{"bad-late-record", false, func(tx *bolt.Tx) error {
+			_, err := tx.Bucket(recordsBucket).Bucket([]byte(run)).CreateBucket([]byte("zzz"))
+			return err
+		}},
+	}
+	for _, tc := range changes {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "runtime.db")
+			db, err := openStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runIncident(t.Context(), db, run, time.Minute, instantClock()); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(func(tx *bolt.Tx) error { return tx.DeleteBucket(runsBucket) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			runtime := incidentReader{path}
+			reader := telemetry.Reader{ClickHouse: telemetry.ClickHouse{URL: warehouse.URL, Client: warehouse.Client()}}
+			server := httptest.NewServer(replay.Engine{Runtime: runtime, Telemetry: reader}.Handler())
+			defer server.Close()
+			list := server.URL + "/api/v1/incidents"
+			detail := list + "/" + run
+			warm := getPhase8(t, server.Client(), detail, "", http.StatusOK)
+			if warm.tag == "" {
+				t.Fatal("legacy store did not produce a validator")
+			}
+			getPhase8(t, server.Client(), detail, warm.tag, http.StatusNotModified)
+			db, err = bolt.Open(path, 0600, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(tc.apply); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := queries.Load()
+			for _, tag := range []string{"", warm.tag} {
+				res := getPhase8(t, server.Client(), detail, tag, http.StatusServiceUnavailable)
+				if res.tag != "" || string(res.body) != "{\"error\":\"evidence unavailable\"}\n" {
+					t.Fatal("structural failure was exposed as valid evidence", res)
+				}
+			}
+			if got, err := runtime.Incident(t.Context(), run); !errors.Is(err, replay.ErrUnavailable) || len(got.Records) != 0 || got.TicketVersion != nil {
+				t.Fatal("partial detail escaped", got, err)
+			}
+			if tc.listFailure {
+				res := getPhase8(t, server.Client(), list, "", http.StatusServiceUnavailable)
+				page, err := runtime.RunPage(t.Context(), "", 100)
+				if res.tag != "" || !errors.Is(err, replay.ErrUnavailable) || len(page.IDs) != 0 {
+					t.Fatal("partial list escaped", page, err)
+				}
+			}
+			if queries.Load() != count {
+				t.Fatal("structural failure reached ClickHouse")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("failed read changed runtime file", err)
+			}
+		})
 	}
 }
