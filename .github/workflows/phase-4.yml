@@ -130,7 +130,7 @@ jobs:
           CAUSALATCH_DURABLE_CONSOLE_INTEGRATION: '1'
         run: |
           docker compose -f compose.durable.yaml -f compose.console.durable.yaml up -d --build --wait --wait-timeout 120 console
-          curl --fail --silent --retry 15 --retry-connrefused http://127.0.0.1:8090/
+          curl --fail --silent --retry 15 --retry-connrefused --output /dev/null http://127.0.0.1:8090/
           go test -race -count=1 -v . -run '^TestDurableComposeInvestigation$'
       - name: Collect durable service diagnostics
         if: failure() && steps.durable.outcome == 'success'

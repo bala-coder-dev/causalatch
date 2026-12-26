@@ -122,7 +122,16 @@ func TestDurableComposeInvestigation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedPhase8Runtime(t, path, run)
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-2 * time.Second)
+	clock := incidentClock{now: func() time.Time { return now }, wait: func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }}
+	seedErr := runIncident(ctx, db, run, time.Minute, clock)
+	if closeErr := db.Close(); seedErr != nil || closeErr != nil {
+		t.Fatal(seedErr, closeErr)
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +164,7 @@ func TestDurableComposeInvestigation(t *testing.T) {
 	}
 	// Publish after login so a working writer and fresh reader are both required.
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:24318/v1/traces")
-	db, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
+	db, err = bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
