@@ -34,6 +34,13 @@ func checkpointFiles(args []string, hold io.Reader, out io.Writer) error {
 				return errors.New("checkpoint capture requires both persistent writer fences")
 			}
 		}
+		// Drain admitted simulations (including their telemetry flush) before
+		// opening either source file. The persistent fences block admission.
+		lease, err := lockRuntime(context.Background(), *runtime, 10*time.Second)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
 	}
 	r, err := openCheckpointDB(*runtime)
 	if err != nil {

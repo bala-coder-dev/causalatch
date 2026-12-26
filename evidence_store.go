@@ -4,36 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"causalatch/internal/replay"
 	bolt "go.etcd.io/bbolt"
 )
 
-// Short read-only opens let the existing CLI retain exclusive write ownership
-// during simulation. A request may receive a storage timeout while a run writes.
+// Each investigation reads a fresh read-only bbolt snapshot.
 type incidentReader struct{ path string }
 
 const runtimeEvidenceBytes = 8 << 20
 
 func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	timeout := 300 * time.Millisecond
-	if deadline, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(deadline))
-		if timeout <= 0 {
-			return context.DeadlineExceeded
-		}
-	}
-	db, err := bolt.Open(r.path, 0600, &bolt.Options{ReadOnly: true, Timeout: timeout})
-	if ctx.Err() != nil {
-		if db != nil {
-			_ = db.Close()
-		}
-		return ctx.Err()
-	}
+	db, err := openRuntimeBolt(ctx, r.path, runtimeReadBudget, bolt.Options{ReadOnly: true})
 	if err != nil {
 		return err
 	}

@@ -2,11 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
-	"time"
 
 	"causalatch/internal/storefence"
 	bolt "go.etcd.io/bbolt"
@@ -66,10 +66,14 @@ var conflictsBucket = []byte("conflicts")
 var errRecordConflict = errors.New("conflicting runtime record")
 
 func openStore(path string) (*bolt.DB, error) {
+	return openStoreContext(context.Background(), path, bolt.Options{})
+}
+
+func openStoreContext(ctx context.Context, path string, options bolt.Options) (*bolt.DB, error) {
 	if err := storefence.CheckWriter(path); err != nil {
 		return nil, err
 	}
-	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
+	db, err := openRuntimeBolt(ctx, path, runtimeWriteBudget, options)
 	if err != nil {
 		return nil, err
 	}
@@ -114,11 +118,15 @@ func putRecord(tx *bolt.Tx, row Record) error {
 func snapshot(db *bolt.DB, run string) (Snapshot, error) {
 	result := Snapshot{ID: run, Records: []Record{}, Edges: []Edge{}, Warnings: []string{}}
 	err := db.View(func(tx *bolt.Tx) error {
-		bucket := tx.Bucket(recordsBucket).Bucket([]byte(run))
+		records, conflicts := tx.Bucket(recordsBucket), tx.Bucket(conflictsBucket)
+		if records == nil || conflicts == nil {
+			return errors.New("runtime evidence storage unavailable")
+		}
+		bucket := records.Bucket([]byte(run))
 		if bucket == nil {
 			return errors.New("run not found")
 		}
-		if warning := tx.Bucket(conflictsBucket).Get([]byte(run)); warning != nil {
+		if warning := conflicts.Get([]byte(run)); warning != nil {
 			result.Warnings = append(result.Warnings, string(warning))
 		}
 		return bucket.ForEach(func(_, raw []byte) error {

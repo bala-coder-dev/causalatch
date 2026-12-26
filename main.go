@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -45,22 +46,23 @@ func execute() (result error) {
 	default:
 		return fmt.Errorf("unknown deadline mode %q", *mode)
 	}
-	if err := os.MkdirAll(filepath.Dir(*path), 0700); err != nil {
-		return err
-	}
-	db, err := openStore(*path)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
 	id := *inspect
 	if id == "" {
+		var err error
 		id, err = newRunID()
 		if err != nil {
 			return err
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if err := os.MkdirAll(filepath.Dir(*path), 0700); err != nil {
+			return err
+		}
+		update, lease, err := beginRuntime(ctx, *path)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
 		var runtimeEnd time.Time
 		if *protocol != "" {
 			provider, err := runtimeTracer(ctx, *protocol)
@@ -76,8 +78,12 @@ func execute() (result error) {
 			var root trace.Span
 			ctx, root = startIncidentSpan(ctx, tracer, id, time.Now())
 			defer func() {
-				if evidence, err := snapshot(db, id); err == nil {
-					traceEvidence(ctx, tracer, evidence)
+				db, err := openRuntimeBolt(context.WithoutCancel(ctx), *path, runtimeReadBudget, bolt.Options{ReadOnly: true})
+				if err == nil {
+					if evidence, err := snapshot(db, id); err == nil {
+						traceEvidence(ctx, tracer, evidence)
+					}
+					_ = db.Close()
 				}
 				if result != nil {
 					root.SetStatus(codes.Error, "")
@@ -85,12 +91,17 @@ func execute() (result error) {
 				root.End(trace.WithTimestamp(runtimeEnd))
 			}()
 		}
-		err = simulate(ctx, db, id, deadline, realClock, *scenario)
+		err = simulateWithUpdates(ctx, update, id, deadline, realClock, *scenario)
 		runtimeEnd = time.Now()
 		if err != nil {
 			return fmt.Errorf("run %s: %w", id, err)
 		}
 	}
+	db, err := openRuntimeBolt(context.Background(), *path, runtimeReadBudget, bolt.Options{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
 	version, err := ticketVersion(db, id)
 	if err != nil {
 		return err

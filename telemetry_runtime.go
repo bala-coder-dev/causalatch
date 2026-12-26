@@ -143,10 +143,10 @@ func startRuntimeSpan(ctx context.Context, run, name string) (context.Context, t
 		trace.WithAttributes(attribute.String("causalatch.run_id", run)))
 }
 
-func traceUpdate(ctx context.Context, db *bolt.DB, run, name string, operation func(*bolt.Tx) error) error {
+func traceUpdate(ctx context.Context, update runtimeUpdate, run, name string, operation func(*bolt.Tx) error) error {
 	_, span := startRuntimeSpan(ctx, run, name)
 	defer span.End()
-	err := db.Update(operation)
+	err := update(ctx, operation)
 	if err != nil {
 		span.SetStatus(codes.Error, "")
 	}

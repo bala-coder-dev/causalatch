@@ -46,7 +46,13 @@ func runIncident(ctx context.Context, db *bolt.DB, run string, deadline time.Dur
 	return simulate(ctx, db, run, deadline, clock, "success")
 }
 
-func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Duration, clock incidentClock, scenario string) (err error) {
+func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Duration, clock incidentClock, scenario string) error {
+	return simulateWithUpdates(ctx, func(_ context.Context, operation func(*bolt.Tx) error) error {
+		return db.Update(operation)
+	}, run, deadline, clock, scenario)
+}
+
+func simulateWithUpdates(ctx context.Context, update runtimeUpdate, run string, deadline time.Duration, clock incidentClock, scenario string) (err error) {
 	if run == "" || deadline <= 0 {
 		return errors.New("invalid run or deadline")
 	}
@@ -66,7 +72,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 			Source: "helpdesk", Sequence: sequence, At: clock.now().UnixMilli()}
 	}
 	save := func(ctx context.Context, rows ...Record) error {
-		return db.Update(func(tx *bolt.Tx) error {
+		return update(ctx, func(tx *bolt.Tx) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -80,7 +86,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 
 	root := makeRecord("incident", "operation.started", "Triage ticket", "entry")
-	if err := traceUpdate(ctx, db, run, "incident.create", func(tx *bolt.Tx) error {
+	if err := traceUpdate(ctx, update, run, "incident.create", func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -172,7 +178,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	// can take time, so evaluate the policy under the same lock as dispatch.
 	decision := makeRecord("write-decision", "policy.evaluated", "Ticket write deadline", "tool")
 	decision.Parent, decision.Resource, decision.Operation = requested.ID, ticketReference, requested.Operation
-	if err := traceUpdate(ctx, db, run, "policy.evaluate_and_dispatch", func(tx *bolt.Tx) error {
+	if err := traceUpdate(ctx, update, run, "policy.evaluate_and_dispatch", func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -212,7 +218,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	committed := makeRecord("write-commit", "mutation.committed", "Ticket assignment updated", "database")
 	committed.Parent, committed.Resource, committed.Operation = processed.ID, ticketReference, requested.Operation
 	committed.Version = initialVersion + 1
-	err = traceUpdate(ctx, db, run, "database.commit", func(tx *bolt.Tx) error {
+	err = traceUpdate(ctx, update, run, "database.commit", func(tx *bolt.Tx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -242,7 +248,7 @@ func simulate(ctx context.Context, db *bolt.DB, run string, deadline time.Durati
 	}
 	// Verify after the commit in a separate transaction, with the state read
 	// and the verification record protected by the same writer lock.
-	if err := traceUpdate(ctx, db, run, "database.verify", func(tx *bolt.Tx) error {
+	if err := traceUpdate(ctx, update, run, "database.verify", func(tx *bolt.Tx) error {
 		value := tx.Bucket(ticketsBucket).Get([]byte(run))
 		if len(value) != 1 || int(value[0]) != committed.Version {
 			return errors.New("ticket verification failed")
@@ -262,7 +268,11 @@ var errRollback = errors.New("simulated transaction rollback")
 func ticketVersion(db *bolt.DB, run string) (int, error) {
 	version := 0
 	err := db.View(func(tx *bolt.Tx) error {
-		value := tx.Bucket(ticketsBucket).Get([]byte(run))
+		tickets := tx.Bucket(ticketsBucket)
+		if tickets == nil {
+			return errors.New("runtime ticket storage unavailable")
+		}
+		value := tickets.Get([]byte(run))
 		if len(value) != 1 {
 			return errors.New("ticket not found")
 		}

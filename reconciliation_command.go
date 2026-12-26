@@ -53,6 +53,14 @@ func reconcileExisting(ctx context.Context, path, run, request string) (reconcil
 	if err = errors.Join(err, reader.Close()); err != nil || !proof.Eligible {
 		return result, err
 	}
+	if err := storefence.CheckWriter(path); err != nil {
+		return result, err
+	}
+	lease, err := lockRuntime(ctx, path, runtimeWriteBudget)
+	if err != nil {
+		return result, err
+	}
+	defer lease.Close()
 	// Reopen the same file and repeat the proof under the write transaction.
 	// The preflight is only a nonmutating reject/no-op path.
 	writer, err := openReconciliationDB(ctx, path, info, false)
