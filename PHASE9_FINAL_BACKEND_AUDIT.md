@@ -106,3 +106,54 @@ There is no atomic snapshot across bbolt and ClickHouse during live reads. An ac
 ## 12. Backend freeze recommendation
 
 C. NOT READY — significant engineering gaps remain.
+
+## 13. P1 remediation and review evidence
+
+Sections 1–12 record the original audit of `e3565c5ae91475d43f6c3a40dd637c7f6293a5d6`. Its report commit `827a07606c018bb8a43270a6a7da24afb11f451f` remains in the branch history. The remediation candidate is `7328770eb46b19c4e9b4a37940bc9e22ce0ebc13`. Backend freeze status awaits independent technical review.
+
+### Runtime storage and conditional HTTP (DI-1)
+
+The API discarded the distinction between a missing database file and a missing run. A telemetry-only response could therefore reuse its previous ETag after losing the authoritative store. The reader now opens the configured bbolt file directly in read-only mode. File-open failures propagate to the API, and the read transaction requires the records, tickets, and conflicts buckets. The list path propagates storage errors as well. A missing store or required bucket yields `503` with `{"error":"evidence unavailable"}` and no ETag. If a healthy store has no record for a valid run, existing telemetry-only and `404` behavior remains available as appropriate.
+
+`TestInvestigationRuntimeStoreUnavailable` exercises matching and stale validators against a healthy store, a missing run, a missing file with and without a prior validator, an incomplete bbolt schema, and recovery after moving the original file back. It checks response status, body, ETag, the absence of warehouse reads on runtime failure, and that investigation neither creates missing files nor changes the recovered database bytes.
+
+### Packaged durable investigation reader (SEC-1)
+
+The local demo console was configured as ClickHouse `default`, but the durable server only permits that user from ClickHouse loopback. The durable console override now uses `spool_reader` from the existing durable user configuration and mounts only the reader credential as a Compose secret. The grant remains exactly `SELECT ON causalatch.spans`. The console mounts runtime evidence read-only and joins the internal storage network. A separate bridge serves its host-loopback port. The Collector, normalizer, writer privileges and demonstration profile retain their existing configuration. [Docker networking model](https://docs.docker.com/engine/network/)
+
+The investigation server reads `CLICKHOUSE_PASSWORD_FILE` when supplied. It requires a dedicated user, bounds the file read, and fails startup for a missing, empty or invalid secret or simultaneous environment password. It disables redirects in file-backed mode. The legacy demonstration and standalone paths retain their existing environment-only credential handling.
+
+Run the packaged topology with `docker compose -f compose.durable.yaml -f compose.console.durable.yaml up -d --build`. Supply the durable users configuration and writer secret already required by the durable profile, set `CAUSALATCH_DURABLE_READER_FILE` to the private reader credential file, and set `CAUSALATCH_CONSOLE_PASSWORD` separately for application authentication. The reader file and the existing `causalatch.db` must be readable by the configured console UID. `CAUSALATCH_CONSOLE_DATA_DIR` overrides the default `./data` directory, and `CAUSALATCH_CONSOLE_UID` and `CAUSALATCH_CONSOLE_GID` can match existing evidence ownership.
+
+`TestDurableComposeInvestigation` runs against the actual packaged console. It requires anonymous reads to return `401`, authenticates through the console session endpoint, reads existing bbolt evidence, publishes new runtime telemetry through the Collector and writer, and reads it back through the console. It checks the running container's reader identity and sole database credential, requires a credential-free ClickHouse request from that same container to be rejected, and checks exact reader grants. The existing durable integration test in the same deployment verifies that the reader receives a permission error for INSERT and that the writer still admits and delivers telemetry.
+
+### Changed files
+
+| File | Remediation |
+| --- | --- |
+| `evidence_store.go` | Preserve authoritative storage failures and require the runtime evidence buckets during reads. |
+| `investigation_test.go` | Assert conditional HTTP behavior, storage side effects, and recovery. |
+| `investigation_server.go` | Load bounded file-backed ClickHouse credentials for the reader. |
+| `compose.console.durable.yaml` | Package the console with the dedicated reader secret in the durable topology. |
+| `console_demo_test.go` | Verify the mounted console, authentication, actual ClickHouse reader identity, and the durable writer-to-reader path. |
+| `phase7_live_test.go` | Use a healthy, initialized empty store in the existing telemetry-only replacement and validator test. Preserve its request and response assertions. |
+| `.github/workflows/phase-4.yml` | Start the packaged durable console in the existing durable job and run its integration test. |
+| `PHASE9_FINAL_BACKEND_AUDIT.md` | Record the implementation, qualification evidence, and review limits. |
+
+### Qualification and remaining limits
+
+The initial Console CI run found that the Phase 7 replacement test used a nonexistent store as its fixture for a valid telemetry-only investigation, and the durable console could not serve its host-loopback port while connected only to the internal storage network. The follow-up uses a healthy empty store for that test, gives the console a separate access bridge, and waits for host-loopback connectivity before invoking the authenticated test. [Initial Console CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51923996544)
+
+The next run authenticated the console successfully and exposed a second fixture issue. The synthetic run started at Unix epoch zero. Durable timestamp validation rejected that OTLP batch with HTTP `400`, so no telemetry was available to the console. The corrected fixture uses a current-time clock and preserves production admission checks. The next run read both evidence streams, but its ClickHouse query-log assertion had no matching entry. The final test verifies identity, secret wiring and access denial directly on the running console container, alongside the end-to-end read and exact grants. [Timestamp fixture run](https://github.com/bala-coder-dev/causalatch/actions/runs/51924342331) · [Query-log assertion run](https://github.com/bala-coder-dev/causalatch/actions/runs/51924699722)
+
+Both complete workflows passed on the exact candidate SHA. [Telemetry CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007897) · [Console CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889)
+
+| Verification | Evidence on the candidate |
+| --- | --- |
+| Go formatting, unit suite, vet and module verification | `gofmt -l` was empty. `go test -count=1 ./...`, `go vet ./...` and `go mod verify` passed locally and in CI. |
+| Linux race and performance regression | `go test -race -count=1 ./...` passed. Live Phase 5–8 regressions, the Phase 7 duplicate and same-count replacement check, and reconciliation during ClickHouse outage passed. [Performance job](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889/job/160540895096) |
+| Full Compose and packaged durable console | Telemetry pipeline and incident reconstruction passed. Console and browser regressions passed. `TestDurableComposeInvestigation` passed under race detection in 0.44 s, alongside the existing durable writer and denied reader INSERT tests. Guest power cuts, filesystem quota and ledger capacity also passed. [Durable job](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889/job/160540895120) |
+| Checkpoint recovery | Healthy and mismatched spool restore, original UUID and endpoint checks, pending overlap and failure injection passed. [Checkpoint evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889/artifacts/17902343903) |
+| Phase 9 paired qualification | Phase 5 at 10K spans, Phase 7 at 20K spans, and Phase 8 restart during active reads each passed all three trials on both the historical qualification comparator `887c134967ffb3c1b349b9812a13cbef6323aa50` and the final candidate, for 18 successful workload runs. [Trial evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889/artifacts/17903228306) |
+
+Live bbolt and ClickHouse reads still lack a shared transaction. Existing investigation-only checkpoint and single-operator console constraints apply. The audit's other findings remain outside this P1 correction.
