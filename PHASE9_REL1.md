@@ -14,7 +14,7 @@ Pending admission times and quarantine totals live in optional bbolt observation
 
 ## Operator signals
 
-In the durable Compose profile an operator can use `docker compose -f compose.durable.yaml exec -T normalizer wget -q -O - http://127.0.0.1:8080/metrics`. Use the existing private network for an approved scraper. The Collector health are separate from this scrape.
+In the durable Compose profile an operator can use `docker compose -f compose.durable.yaml exec -T normalizer wget -q -O - http://127.0.0.1:8080/metrics`. Use the existing private network for an approved scraper. Collector health is separate from this scrape.
 
 | Signal | Semantics and initial threshold |
 | --- | --- |
@@ -31,3 +31,24 @@ In the durable Compose profile an operator can use `docker compose -f compose.du
 - Verify retry and recovery signals, duplicate admission without incrementing new identities, hard-cap rejection, mismatch and original destination recovery, quarantine separation, and durable gauges and timestamp provenance across restart. Require old spool metadata to report pending age as unknown.
 - The pinned Compose outage test checks three retained spans and zero stored while ClickHouse is down, three confirmed spans after original destination recovery, and separate mismatch and headroom signals after replacement. It still runs the HTTP and gRPC crash and retry checks.
 - Record before and after metrics by scenario, run formatting, Go unit and race checks, vet, module verification and both complete Phase 9 CI workflows. Compare scrape overhead with empty and 1,000-batch spools using `go test -run '^$' -bench '^BenchmarkDurableMetricsScrape$' -benchmem ./internal/telemetry`.
+
+## Measured results
+
+The remediation candidate is `b097150311ec9d745444adbfeee1a8e37487a087`. The same in-process HTTP scrape benchmark ran against a disposable copy of the baseline and the candidate with Windows/amd64, Go 1.27.5, an Intel i5-12450H, `-benchtime=250ms`, and three trials. The table shows median benchmark averages. It excludes network and scrape interval time and does not establish tail latency under production load.
+
+| Pending batches | Baseline | Candidate |
+| --- | ---: | ---: |
+| 0 | 1.50 µs, 1,056 B allocated | 14.51 µs, 11,665 B allocated |
+| 1,000 | 1.48 µs, 1,056 B allocated | 17.23 µs, 12,082 B allocated |
+
+| Controlled fault | Baseline observation | Candidate observation |
+| --- | --- | --- |
+| Downstream unavailable | Admission health `204`, no backlog or retry signal | Admission health `204`, one pending span and one destination retry, zero stored |
+| Ambiguous insert response | No dedicated signal | One uncertain-ack retry, pending span retained, zero stored |
+| Confirmed insert and committed dequeue | `stored_total=0` despite delivered evidence | `stored_total=1`, pending zero, one recovery |
+| Permanent payload rejection | Retained count only in bbolt | One quarantined span and 339 quarantined bytes in the fixture, no added delivery credit |
+| Restart with pending and quarantined work | No phase-specific gauges or age | Pending and quarantine gauges preserved, recorded age at least 60 s, process delivery counter reset |
+
+The fixture also rejected new identities at the hard identity cap, preserved exact duplicate admission, and kept admission blocked on positively observed destination mismatch. A pre-observability spool accurately reported pending and quarantined spans while reporting the age of its oldest legacy batch as unknown.
+
+Formatting, local Go unit tests, vet and module verification passed. CI passed `go test -race -count=1 ./...`, both Compose profiles, durable crash and quota checks, healthy and mismatched checkpoints, and deployed investigation regression tests. The real durable Compose outage exposed three pending spans and zero delivery credit. It exposed three confirmed spans and zero pending after recovery, then a mismatch and no admission headroom when tested against a replacement. The inherited qualification runner compared `887c134967ffb3c1b349b9812a13cbef6323aa50` with the exact candidate. Phase 5 at 10K spans, Phase 7 at 20K spans, and Phase 8 restart during reads each passed all three pairs, for 18 successful workload runs. [Telemetry CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51932949131) · [Console CI](https://github.com/bala-coder-dev/causalatch/actions/runs/51932948833) · [Durable job](https://github.com/bala-coder-dev/causalatch/actions/runs/51932948833/job/160565902226) · [Checkpoint evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51932948833/artifacts/17906800193) · [Full-scale trial evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51932948833/artifacts/17905399421)
