@@ -107,6 +107,7 @@ func (s *Spool) validate(tx *bolt.Tx) error {
 	}
 	pending, quarantine := tx.Bucket(spoolPending), tx.Bucket(spoolQuarantine)
 	seen := make(map[string]struct{}, int(expected.pendingSpans))
+	var observedQuarantine quarantineCounts
 	for _, queue := range []*bolt.Bucket{pending, quarantine} {
 		if err := queue.ForEach(func(key, record []byte) error {
 			if !validBatchRecord(key, record) || binary.BigEndian.Uint64(key) > pending.Sequence() ||
@@ -114,6 +115,9 @@ func (s *Spool) validate(tx *bolt.Tx) error {
 				return errors.New("invalid telemetry spool queue entry")
 			}
 			batch := pendingBatch{key: key, record: record}
+			if queue == quarantine {
+				observedQuarantine.add(batch)
+			}
 			actual.pendingSpans += batch.spanCount()
 			actual.pendingBytes += uint64(len(batch.payload()))
 			if actual.pendingSpans > expected.pendingSpans || actual.pendingBytes > expected.pendingBytes {
@@ -126,6 +130,20 @@ func (s *Spool) validate(tx *bolt.Tx) error {
 	}
 	if actual != expected {
 		return errors.New("telemetry spool queue disagrees with accounting")
+	}
+	if recorded, err := quarantineFrom(meta, observedQuarantine); err != nil || recorded != observedQuarantine {
+		return errors.New("telemetry spool quarantine observation disagrees with queue")
+	}
+	s.legacyQuarantine = observedQuarantine
+	if times := tx.Bucket(spoolPendingTimes); times != nil {
+		if err := times.ForEach(func(key, value []byte) error {
+			if len(key) != 8 || len(value) != 8 || int64(binary.BigEndian.Uint64(value)) <= 0 || pending.Get(key) == nil {
+				return errors.New("invalid telemetry spool pending admission time")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

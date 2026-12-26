@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	errPermanentPayload       = errors.New("ClickHouse permanently rejected filtered payload")
-	errDestinationUnavailable = errors.New("durable telemetry destination temporarily unavailable")
+	errPermanentPayload         = errors.New("ClickHouse permanently rejected filtered payload")
+	errDestinationUnavailable   = errors.New("durable telemetry destination temporarily unavailable")
+	errUncertainAcknowledgement = errors.New("uncertain durable telemetry insert acknowledgement")
 )
 
 // PrepareDelivery verifies the destination for this process and binds a new
@@ -62,6 +63,9 @@ func (s *Spool) WaitForDelivery(ctx context.Context, dest ClickHouse, logger *sl
 	for delay := 250 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
 		err := s.PrepareDelivery(ctx, dest)
 		if !errors.Is(err, errDestinationUnavailable) {
+			if err == nil {
+				s.deliveryResult(ctx, deliveryDestination, nil, logger)
+			}
 			return err
 		}
 		logger.Warn("waiting for durable telemetry destination verification")
@@ -127,6 +131,9 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		if payload != nil {
+			return "", errUncertainAcknowledgement
+		}
 		return "", errDestinationUnavailable
 	}
 	defer response.Body.Close()
@@ -137,8 +144,14 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 		if payload != nil && (exception == "27" || exception == "53" || exception == "117") {
 			return "", errPermanentPayload
 		}
+		if payload != nil && response.StatusCode >= http.StatusInternalServerError {
+			return "", errUncertainAcknowledgement
+		}
 		switch response.StatusCode {
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusTooManyRequests:
+			if payload != nil {
+				return "", errUncertainAcknowledgement
+			}
 			return "", errDestinationUnavailable
 		}
 		return "", errors.New("durable telemetry destination rejected the query")
@@ -149,9 +162,15 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		if payload != nil {
+			return "", errUncertainAcknowledgement
+		}
 		return "", errDestinationUnavailable
 	}
 	if len(result) > responseLimit || response.Trailer.Get("X-ClickHouse-Exception-Code") != "" {
+		if payload != nil {
+			return "", errUncertainAcknowledgement
+		}
 		return "", errors.New("invalid durable telemetry response")
 	}
 	if payload != nil {
@@ -159,7 +178,7 @@ func (dest ClickHouse) deliveryQuery(ctx context.Context, sql string, payload []
 			Written uint64 `json:"written_rows,string"`
 		}
 		if len(result) != 0 || json.Unmarshal([]byte(response.Header.Get("X-ClickHouse-Summary")), &summary) != nil || summary.Written != rows {
-			return "", errors.New("uncertain durable telemetry insert acknowledgement")
+			return "", errUncertainAcknowledgement
 		}
 	}
 	return string(result), ctx.Err()
@@ -191,13 +210,26 @@ func (s *Spool) finish(ctx context.Context, b pendingBatch, quarantine bool) err
 		if !bytes.Equal(pending.Get(b.key), b.record) {
 			return errors.New("durable telemetry batch changed during delivery")
 		}
+		if times := tx.Bucket(spoolPendingTimes); times != nil {
+			if err := times.Delete(b.key); err != nil {
+				return err
+			}
+		}
+		meta := tx.Bucket(spoolMeta)
 		if quarantine {
+			counts, err := quarantineFrom(meta, s.legacyQuarantine)
+			if err != nil {
+				return err
+			}
+			counts.add(b)
+			if err := counts.put(meta); err != nil {
+				return err
+			}
 			if err := tx.Bucket(spoolQuarantine).Put(b.key, b.record); err != nil {
 				return err
 			}
 			return pending.Delete(b.key)
 		}
-		meta := tx.Bucket(spoolMeta)
 		counts, err := countsFrom(meta)
 		if err != nil {
 			return err
@@ -234,10 +266,15 @@ func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logge
 				binding, err = s.destination()
 				if err == nil {
 					err = s.verifyDestination(ctx, dest, binding)
+					s.deliveryResult(ctx, deliveryDestination, err, logger)
+				} else {
+					s.deliveryResult(ctx, deliverySpool, err, logger)
 				}
 			}
 		} else if err == nil {
 			err = s.deliverBatch(ctx, dest, batch, logger)
+		} else {
+			s.deliveryResult(ctx, deliverySpool, err, logger)
 		}
 		if err == nil {
 			backoff = initialBackoff
@@ -246,7 +283,7 @@ func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logge
 		if ctx.Err() != nil {
 			return
 		}
-		reason := "destination or spool unavailable"
+		reason := deliveryNames[s.metrics.state.Load()]
 		if errors.Is(err, errDestinationMismatch) {
 			reason = "destination identity changed; admission blocked"
 		}
@@ -262,11 +299,19 @@ func (s *Spool) Deliver(ctx context.Context, dest ClickHouse, logger *slog.Logge
 	}
 }
 
-func (s *Spool) deliverBatch(ctx context.Context, dest ClickHouse, batch pendingBatch, logger *slog.Logger) error {
+func (s *Spool) deliverBatch(ctx context.Context, dest ClickHouse, batch pendingBatch, logger *slog.Logger) (err error) {
+	failure := deliverySpool
+	quarantined := false
+	defer func() {
+		if !quarantined {
+			s.deliveryResult(ctx, failure, err, logger)
+		}
+	}()
 	binding, err := s.destination()
 	if err != nil {
 		return err
 	}
+	failure = deliveryDestination
 	if err := s.verifyDestination(ctx, dest, binding); err != nil {
 		return err
 	}
@@ -275,11 +320,20 @@ func (s *Spool) deliverBatch(ctx context.Context, dest ClickHouse, batch pending
 	if err != nil && !quarantine {
 		return err
 	}
+	failure = deliverySpool
 	if err := s.finish(ctx, batch, quarantine); err != nil {
 		return err
 	}
 	if quarantine {
+		quarantined = true
+		s.metrics.lastActivity.Store(time.Now().Unix())
+		s.metrics.quarantined.Add(batch.spanCount())
 		logger.Error("durable telemetry quarantined", "spans", batch.spanCount(), "reason", "destination payload rejection")
+	} else {
+		// Only a confirmed insert followed by a successful synced dequeue
+		// can advance the operator-facing delivery count.
+		s.metrics.delivered.Add(batch.spanCount())
+		s.metrics.lastDelivery.Store(time.Now().Unix())
 	}
 	return nil
 }

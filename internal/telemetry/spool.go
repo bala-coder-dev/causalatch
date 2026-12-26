@@ -60,11 +60,13 @@ func (c spoolCounts) put(meta *bolt.Bucket) error {
 // Spool owns a single synced bbolt file. Admission is private so callers must
 // enter through the OTLP receiver and its validator and allowlist.
 type Spool struct {
-	db       *bolt.DB
-	limits   spoolLimits
-	writer   chan struct{}
-	notify   chan struct{}
-	mismatch atomic.Bool
+	db               *bolt.DB
+	limits           spoolLimits
+	writer           chan struct{}
+	notify           chan struct{}
+	mismatch         atomic.Bool
+	metrics          durableMetrics
+	legacyQuarantine quarantineCounts
 }
 
 func OpenSpool(path string) (*Spool, error) { return openSpool(path, durableLimits) }
@@ -250,6 +252,7 @@ func (s *Spool) admit(ctx context.Context, rows []Span) error {
 		}
 		batch = append(batch, candidate{row.TraceID + row.SpanID, encoded, sha256.Sum256(encoded)})
 	}
+	var newlyAdmitted uint64
 	err := s.update(ctx, func(tx *bolt.Tx) error {
 		if s.mismatch.Load() {
 			return errDestinationMismatch
@@ -303,12 +306,19 @@ func (s *Spool) admit(ctx context.Context, rows []Span) error {
 		if err := pending.Put(key[:], record); err != nil {
 			return err
 		}
+		if err := recordPendingTime(tx, key[:]); err != nil {
+			return err
+		}
+		newlyAdmitted = added
 		return counts.put(meta)
 	})
 	if errors.Is(err, errSpoolUnchanged) {
+		s.metrics.duplicates.Add(uint64(len(rows)))
 		return nil
 	}
 	if err == nil {
+		s.metrics.admitted.Add(newlyAdmitted)
+		s.metrics.duplicates.Add(uint64(len(rows)) - newlyAdmitted)
 		select {
 		case s.notify <- struct{}{}:
 		default:

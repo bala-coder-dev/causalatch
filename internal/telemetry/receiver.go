@@ -28,6 +28,7 @@ type Receiver struct {
 	spool                      *Spool
 	logger                     *slog.Logger
 	stored, rejected, failures atomic.Uint64
+	scraping                   atomic.Bool
 	slots                      chan struct{}
 }
 
@@ -55,10 +56,7 @@ func newReceiver(store Store, spool *Spool, logger *slog.Logger) http.Handler {
 		}
 		w.WriteHeader(204)
 	})
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w, "causalatch_spans_stored_total %d\ncausalatch_spans_rejected_total %d\ncausalatch_ingestion_failures_total %d\n", r.stored.Load(), r.rejected.Load(), r.failures.Load())
-	})
+	mux.HandleFunc("GET /metrics", r.serveMetrics)
 	return mux
 }
 
@@ -129,6 +127,7 @@ func (r *Receiver) export(w http.ResponseWriter, req *http.Request) {
 		}
 		if err := r.spool.admit(req.Context(), rows); err != nil {
 			r.failures.Add(1)
+			r.spool.metrics.admissionFailure(err)
 			if errors.Is(err, errSpoolConflict) || errors.Is(err, errSpoolBatch) {
 				write(400, &code.Status{Code: 3, Message: err.Error()})
 				return

@@ -58,6 +58,25 @@ func TestDurableComposeRecovery(t *testing.T) {
 		}
 		t.Fatalf("timed out waiting for %q from %s", want, query)
 	}
+	metricsEventually := func(expected ...string) {
+		t.Helper()
+		stop := time.Now().Add(15 * time.Second)
+		for {
+			body := "\n" + docker("exec", normalizer, "wget", "-q", "-O", "-", "http://127.0.0.1:8080/metrics") + "\n"
+			visible := true
+			for _, item := range expected {
+				visible = visible && strings.Contains(body, "\n"+item+"\n")
+			}
+			if visible {
+				t.Log("live normalizer metrics verified", expected)
+				return
+			}
+			if time.Now().After(stop) {
+				t.Fatalf("normalizer metrics do not show %v: %s", expected, body)
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
 	for _, container := range []string{db, normalizer} {
 		if got := docker("inspect", "-f", "{{json .HostConfig.PortBindings}}", container); got != "{}" && got != "null" {
 			t.Fatalf("%s has published ports: %s", container, got)
@@ -161,6 +180,8 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if got, err := grpcClient.Export(ctx, second); err != nil || got.GetPartialSuccess().GetRejectedSpans() != 0 || got.GetPartialSuccess().GetErrorMessage() != "" {
 		t.Fatalf("gRPC did not acknowledge durable admission during outage: %v %v", got, err)
 	}
+	metricsEventually("causalatch_spans_admitted_total 3", "causalatch_spool_pending_spans 3",
+		"causalatch_spool_oldest_pending_known 1", "causalatch_spans_stored_total 0", `causalatch_delivery_state{state="destination"} 1`)
 	if raw := docker("exec", normalizer, "cat", "/spool/telemetry.db"); strings.Contains(raw, marker) || !strings.Contains(raw, `"operation_name":"chat"`) {
 		t.Fatal("persistent telemetry failed its privacy canary")
 	}
@@ -212,6 +233,7 @@ func TestDurableComposeRecovery(t *testing.T) {
 	docker("start", db)
 	where := " WHERE trace_id='" + hex.EncodeToString(traceID) + "'"
 	queryEventually("SELECT count() FROM causalatch.spans FINAL"+where, "3")
+	metricsEventually("causalatch_spans_stored_total 3", "causalatch_spool_pending_spans 0", "causalatch_spool_quarantine_spans 0")
 	conflict := proto.CloneOf(first)
 	conflicting := conflict.ResourceSpans[0].ScopeSpans[0].Spans
 	conflicting[0].SpanId = []byte("notadded")
@@ -266,6 +288,7 @@ func TestDurableComposeRecovery(t *testing.T) {
 	if code, err := httpPost(first); err != nil || code != http.StatusServiceUnavailable {
 		t.Fatalf("live receiver accepted admission after detecting a replacement: %d %v", code, err)
 	}
+	metricsEventually("causalatch_spool_destination_mismatch 1", "causalatch_spool_admission_headroom 0", `causalatch_delivery_state{state="mismatch"} 1`)
 	docker("restart", normalizer)
 	deadline = time.Now().Add(20 * time.Second)
 	for {
