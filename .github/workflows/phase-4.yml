@@ -111,6 +111,13 @@ jobs:
           echo "CAUSALATCH_DURABLE_USERS_FILE=$dir/users.xml" >> "$GITHUB_ENV"
           echo "CAUSALATCH_DURABLE_PASSWORD_FILE=$dir/writer" >> "$GITHUB_ENV"
           echo "CAUSALATCH_DURABLE_READER_FILE=$dir/reader" >> "$GITHUB_ENV"
+          mkdir -m 0700 "$dir/runtime"
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "CAUSALATCH_CONSOLE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_CONSOLE_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_CONSOLE_GID=$(id -g)" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_CONSOLE_DATA_DIR=$dir/runtime" >> "$GITHUB_ENV"
       - name: Verify Collector configuration and live recovery
         env:
           CAUSALATCH_DURABLE_INTEGRATION: '1'
@@ -118,12 +125,18 @@ jobs:
           docker run --rm --mount "type=bind,source=$PWD/deploy/collector-durable.yaml,target=/cfg.yaml,readonly" otel/opentelemetry-collector-contrib:0.144.0 validate --config=/cfg.yaml
           docker compose -f compose.durable.yaml up -d --build --wait --wait-timeout 120
           go test -race -count=1 -v ./internal/telemetry -run '^TestDurable(ComposeRecovery|ProcessCrash|DeliveryUncertainAcknowledgement|DestinationMismatchSurvivesOutage|Admission.*|Spool.*)$'
+      - name: Verify the packaged durable investigation console
+        env:
+          CAUSALATCH_DURABLE_CONSOLE_INTEGRATION: '1'
+        run: |
+          docker compose -f compose.durable.yaml -f compose.console.durable.yaml up -d --build --wait --wait-timeout 120 console
+          go test -race -count=1 -v . -run '^TestDurableComposeInvestigation$'
       - name: Collect durable service diagnostics
         if: failure() && steps.durable.outcome == 'success'
-        run: docker compose -f compose.durable.yaml logs --no-color --tail 50
+        run: docker compose -f compose.durable.yaml -f compose.console.durable.yaml logs --no-color --tail 50
       - name: Stop disposable durable stack
         if: always() && steps.durable.outcome == 'success'
-        run: docker compose -f compose.durable.yaml down --volumes
+        run: docker compose -f compose.durable.yaml -f compose.console.durable.yaml down --volumes
       - name: Verify Linux guest power cuts and dedicated filesystem quota
         run: |
           docker run --rm --mount "type=bind,source=$PWD,target=/src,readonly" -w /src golang:1.27.5-alpine sh deploy/test-durable-host.sh

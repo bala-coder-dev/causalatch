@@ -1,0 +1,15 @@
+services:
+  console:
+    extends:
+      file: compose.console.yaml
+      service: console
+    environment:
+      CLICKHOUSE_USER: spool_reader
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/spool_reader
+    secrets: [spool_reader]
+    volumes:
+      - ${CAUSALATCH_CONSOLE_DATA_DIR:-./data}:/data:ro
+
+secrets:
+  spool_reader:
+    file: ${CAUSALATCH_DURABLE_READER_FILE:?set CAUSALATCH_DURABLE_READER_FILE}

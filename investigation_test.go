@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,11 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"causalatch/internal/replay"
 	"causalatch/internal/telemetry"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestSavedIncidentReplay(t *testing.T) {
@@ -64,6 +67,98 @@ func TestSavedIncidentReplay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvestigationRuntimeStoreUnavailable(t *testing.T) {
+	const run = "938123b983c82e9ba30582bf1500a91e"
+	const other = "138123b983c82e9ba30582bf1500a91e"
+	var queries atomic.Int32
+	warehouse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		if r.URL.Query().Get("param_id") != run {
+			w.Header().Set("X-ClickHouse-Summary", `{"result_rows":"0"}`)
+			return
+		}
+		w.Header().Set("X-ClickHouse-Summary", `{"result_rows":"1"}`)
+		_, _ = io.WriteString(w, run+"\t0000000000000001\t\t\tchat\t10\t20\t0\t\n")
+	}))
+	defer warehouse.Close()
+	path := filepath.Join(t.TempDir(), "runtime.db")
+	reader := telemetry.Reader{ClickHouse: telemetry.ClickHouse{URL: warehouse.URL, Client: warehouse.Client()}}
+	api := httptest.NewServer(replay.Engine{Runtime: incidentReader{path}, Telemetry: reader}.Handler())
+	defer api.Close()
+	list, detail := api.URL+"/api/v1/incidents", api.URL+"/api/v1/incidents/"+run
+	checkUnavailable := func(endpoint, tag string) {
+		t.Helper()
+		before := queries.Load()
+		res := getPhase8(t, api.Client(), endpoint, tag, http.StatusServiceUnavailable)
+		if res.tag != "" || string(res.body) != "{\"error\":\"evidence unavailable\"}\n" || queries.Load() != before {
+			t.Fatalf("unexpected unavailable response: %+v", res)
+		}
+	}
+	checkUnavailable(detail, "")
+	checkUnavailable(list, "")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("API created a missing database: %v", err)
+	}
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm := getPhase8(t, api.Client(), detail, "", http.StatusOK)
+	if warm.tag == "" || warm.investigation(t).Explanation.TelemetryEvidence != "present" || warm.investigation(t).Explanation.RuntimeEvidence != "missing" {
+		t.Fatal("expected a valid telemetry-only view", warm.tag, string(warm.body))
+	}
+	if same := getPhase8(t, api.Client(), detail, warm.tag, http.StatusNotModified); same.tag != warm.tag || len(same.body) != 0 {
+		t.Fatal("matching conditional read changed", same)
+	}
+	if stale := getPhase8(t, api.Client(), detail, `"stale"`, http.StatusOK); stale.tag != warm.tag || !bytes.Equal(stale.body, warm.body) {
+		t.Fatal("stale conditional read did not return the full view", stale)
+	}
+	if absent := getPhase8(t, api.Client(), list+"/"+other, "*", http.StatusNotFound); absent.tag != "" || string(absent.body) != "{\"error\":\"incident not found\"}\n" {
+		t.Fatal("missing incident in a healthy store changed", absent)
+	}
+	if err := os.Rename(path, path+".held"); err != nil {
+		t.Fatal(err)
+	}
+	checkUnavailable(detail, warm.tag)
+	checkUnavailable(detail, "")
+	checkUnavailable(list, "")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("API recreated a disappeared database: %v", err)
+	}
+	if err := os.Rename(path+".held", path); err != nil {
+		t.Fatal(err)
+	}
+	if recovered := getPhase8(t, api.Client(), detail, warm.tag, http.StatusNotModified); recovered.tag != warm.tag || len(recovered.body) != 0 {
+		t.Fatal("conditional read after store recovery changed", recovered)
+	}
+	if recovered := getPhase8(t, api.Client(), detail, "", http.StatusOK); recovered.tag != warm.tag || !bytes.Equal(recovered.body, warm.body) {
+		t.Fatal("store recovery changed the healthy view", recovered)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+		t.Fatal("read path modified the database", err)
+	}
+	// A valid bbolt file with no authoritative schema is also unavailable.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkUnavailable(detail, warm.tag)
+	checkUnavailable(list, "")
 }
 
 func TestComposeInvestigation(t *testing.T) {

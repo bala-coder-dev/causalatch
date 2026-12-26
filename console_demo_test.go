@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/cookiejar"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +103,96 @@ func TestSeedConsoleDemo(t *testing.T) {
 	if err := os.WriteFile(manifest, body, 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDurableComposeInvestigation(t *testing.T) {
+	if os.Getenv("CAUSALATCH_DURABLE_CONSOLE_INTEGRATION") != "1" {
+		t.Skip("requires the packaged durable Compose console")
+	}
+	const origin = "http://127.0.0.1:8090"
+	dir := os.Getenv("CAUSALATCH_CONSOLE_DATA_DIR")
+	password := os.Getenv("CAUSALATCH_CONSOLE_PASSWORD")
+	if dir == "" || password == "" {
+		t.Fatal("requires a disposable runtime directory and console password")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	path := filepath.Join(dir, "causalatch.db")
+	run, err := newRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPhase8Runtime(t, path, run)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	endpoint := origin + "/api/v1/incidents/" + run
+	getPhase8(t, client, endpoint, "", http.StatusUnauthorized)
+	login, err := json.Marshal(map[string]string{"password": password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/api/v1/session", bytes.NewReader(login))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Origin", origin)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("packaged console login returned %d", response.StatusCode)
+	}
+	before := getPhase8(t, client, endpoint, "", http.StatusOK).investigation(t)
+	assertPhase8Mutation(t, before, "COMMITTED")
+	if before.Explanation.TelemetryEvidence != "missing" {
+		t.Fatalf("authenticated reader could not query the warehouse: %s", before.Explanation.TelemetryEvidence)
+	}
+	// Publish after login so a working writer and fresh reader are both required.
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:24318/v1/traces")
+	db, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	publishDemo(t, db, run)
+	for {
+		res, err := fetchPhase8(ctx, client, endpoint, "")
+		if err != nil || res.status != http.StatusOK {
+			t.Fatalf("authenticated investigation failed: %d %v", res.status, err)
+		}
+		view := res.investigation(t)
+		assertPhase8Mutation(t, view, "COMMITTED")
+		if view.Explanation.TelemetryEvidence == "present" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("durable writer telemetry did not appear in the console")
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	sql := func(query string) string {
+		t.Helper()
+		result, err := exec.CommandContext(ctx, "docker", "exec", "causalatch-durable-clickhouse-1", "clickhouse-client", "--query", query).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ClickHouse evidence query: %v\n%s", err, result)
+		}
+		return strings.TrimSpace(string(result))
+	}
+	sql("SYSTEM FLUSH LOGS")
+	if got := sql("SELECT DISTINCT user FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE 'SELECT trace_id,span_id,%arrayStringConcat%' AND query NOT LIKE '%system.query_log%'"); got != "spool_reader" {
+		t.Fatalf("packaged console query identity: %q", got)
+	}
+	if got := sql("SHOW GRANTS FOR spool_reader"); got != "GRANT SELECT ON causalatch.spans TO spool_reader" {
+		t.Fatalf("packaged console reader grants: %q", got)
+	}
+	t.Log("authenticated packaged console read authoritative evidence and fresh durable telemetry as spool_reader")
 }
 
 func TestPublishConsoleLateTelemetry(t *testing.T) {

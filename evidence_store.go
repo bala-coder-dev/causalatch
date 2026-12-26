@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"time"
 
 	"causalatch/internal/replay"
@@ -19,12 +18,6 @@ const runtimeEvidenceBytes = 8 << 20
 
 func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) error {
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, err := os.Stat(r.path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return replay.ErrNotFound
-		}
 		return err
 	}
 	timeout := 300 * time.Millisecond
@@ -45,7 +38,12 @@ func (r incidentReader) view(ctx context.Context, read func(*bolt.Tx) error) err
 		return err
 	}
 	defer db.Close()
-	if err := db.View(read); err != nil {
+	if err := db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(recordsBucket) == nil || tx.Bucket(ticketsBucket) == nil || tx.Bucket(conflictsBucket) == nil {
+			return replay.ErrUnavailable
+		}
+		return read(tx)
+	}); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -131,9 +129,6 @@ func (r incidentReader) runPage(ctx context.Context, after string, limit int, wi
 	page := replay.RunPage{IDs: make([]string, 0, limit)}
 	err := r.view(ctx, func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(recordsBucket)
-		if bucket == nil {
-			return nil
-		}
 		cursor := bucket.Cursor()
 		key, _ := cursor.Seek([]byte(after))
 		if string(key) == after && key != nil {
@@ -165,8 +160,5 @@ func (r incidentReader) runPage(ctx context.Context, after string, limit int, wi
 		}
 		return nil
 	})
-	if errors.Is(err, replay.ErrNotFound) {
-		err = nil
-	}
 	return page, err
 }

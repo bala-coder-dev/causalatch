@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,9 +30,27 @@ func serveInvestigation(addr, path, webDir string) error {
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 			return errors.New("CLICKHOUSE_URL must be an HTTP endpoint without embedded credentials")
 		}
+		user := os.Getenv("CLICKHOUSE_USER")
+		password := os.Getenv("CLICKHOUSE_PASSWORD")
+		client := &http.Client{Timeout: 5 * time.Second}
+		if path := os.Getenv("CLICKHOUSE_PASSWORD_FILE"); path != "" {
+			if user == "" || user == "default" || password != "" || u.RawQuery != "" || u.Fragment != "" {
+				return errors.New("ClickHouse reader password file requires a dedicated user and an endpoint without query or fragment")
+			}
+			file, err := os.Open(path)
+			if err != nil {
+				return errors.New("ClickHouse reader password file unavailable")
+			}
+			secret, err := io.ReadAll(io.LimitReader(file, 4097))
+			closeErr := file.Close()
+			password = strings.TrimRight(string(secret), "\r\n")
+			if err != nil || closeErr != nil || len(secret) > 4096 || password == "" {
+				return errors.New("invalid ClickHouse reader password file")
+			}
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		}
 		engine.Telemetry = telemetry.Reader{ClickHouse: telemetry.ClickHouse{
-			URL: u.String(), User: os.Getenv("CLICKHOUSE_USER"), Password: os.Getenv("CLICKHOUSE_PASSWORD"),
-			Client: &http.Client{Timeout: 5 * time.Second},
+			URL: u.String(), User: user, Password: password, Client: client,
 		}}
 	}
 	handler := engine.Handler()
