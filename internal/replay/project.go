@@ -133,7 +133,7 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 	if terminal.count == 1 && !runtime.Conflict {
 		explanation.Outcome = terminal.record.Kind
 		explanation.TerminalEvidence = recordNode(terminal.record.ID)
-		explanation.Complete = telemetry == "present" || telemetry == "disabled"
+		explanation.Complete = found && (telemetry == "present" || telemetry == "disabled")
 		explanation.Confidence = "authoritative_terminal_record"
 	} else if terminal.count > 1 || runtime.Conflict {
 		graph.Issues = append(graph.Issues, Issue{Code: "conflicting_runtime_evidence"})
@@ -190,7 +190,7 @@ func project(id string, runtime RuntimeEvidence, spans []Span, found bool, telem
 	}
 	for _, issue := range graph.Issues {
 		switch issue.Code {
-		case "missing_runtime_parent", "missing_runtime_wait", "missing_span_parent", "invalid_parent_cycle", "conflicting_span_identity",
+		case "missing_runtime_parent", "missing_runtime_wait", "missing_span_parent", "missing_span_link", "invalid_parent_cycle", "conflicting_span_identity",
 			"conflicting_seed_versions", "conflicting_mutation_records":
 			explanation.Complete = false
 		}

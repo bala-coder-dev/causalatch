@@ -113,6 +113,10 @@ Remove-Item Env:CAUSALATCH_INTEGRATION
 go test ./internal/replay -run '^$' -bench '^BenchmarkInvestigation$' -benchmem
 ```
 
+`explanation.complete` describes the evidence available in this investigation snapshot. It requires one consistent authoritative bbolt terminal record, successful telemetry with spans or explicitly disabled telemetry, a resolved proof for every recorded mutation request, and agreement between the latest commit and current ticket version when a commit is recorded. Missing runtime parents or waits, missing span parents or in-scope link targets, parent cycles, and conflicting span identities, seed versions or mutation records make it false. Ordering and timestamp diagnostics and optional producer-reported correlations remain visible without changing completeness by themselves.
+
+An OpenTelemetry link is in scope when its target trace has at least one span in the snapshot. A missing target in that trace emits `missing_span_link` and makes the investigation incomplete. A link to a trace outside the snapshot emits `missing_external_span_link` and is informational. If both endpoints are available, a cross-trace link is preserved as a `span_link` edge. Replay does not fetch other traces to follow optional links. Each mutation's `verified` flag still comes from its independent bbolt proof and may be true for an incomplete investigation.
+
 See [Phase 3 architecture and limits](PHASE3.md) for data ownership and verification semantics.
 
 ## Investigation console

@@ -176,3 +176,87 @@ func TestTelemetryCannotProveMutation(t *testing.T) {
 		t.Fatal("telemetry was promoted into authoritative evidence")
 	}
 }
+
+func TestInvestigationCompletenessRequiresInScopeCausality(t *testing.T) {
+	version := 2
+	records := []Record{
+		{ID: "seed", Kind: "state.seeded", Version: 1},
+		{ID: "request", Kind: "mutation.requested"},
+		{ID: "policy", Kind: "policy.evaluated", Parent: "request", Decision: "allowed"},
+		{ID: "dispatch", Kind: "operation.dispatched", Parent: "policy"},
+		{ID: "execution", Kind: "operation.executed", Parent: "dispatch"},
+		{ID: "commit", Kind: "mutation.committed", Parent: "execution", Version: 2},
+		{ID: VerificationRecordID, Kind: "mutation.verified", Parent: "commit", Version: 2},
+		{ID: "terminal", Kind: "incident.completed", Parent: VerificationRecordID},
+	}
+	for i := range records {
+		records[i].Sequence, records[i].AtMS = i+1, int64(i+1)
+		records[i].Operation, records[i].Resource = "assign", "ticket"
+	}
+	source := Ref{sampleRun, "0000000000000001"}
+	sameTrace := Ref{source.TraceID, "0000000000000002"}
+	otherTrace := Ref{"abcdef00000000000000000000000001", "0000000000000002"}
+	for _, tc := range []struct {
+		name, issue, telemetry string
+		link, additional       Ref
+		waitFor                string
+		removeVerification     bool
+		complete, verified     bool
+	}{
+		{name: "complete terminal and mutation evidence", telemetry: "present", complete: true, verified: true},
+		{name: "complete with telemetry disabled", telemetry: "disabled", complete: true, verified: true},
+		{name: "missing same-trace span link", telemetry: "present", link: sameTrace, issue: "missing_span_link", verified: true},
+		{name: "missing span in a second in-scope trace", telemetry: "present", link: otherTrace,
+			additional: Ref{otherTrace.TraceID, "0000000000000003"}, issue: "missing_span_link", verified: true},
+		{name: "valid cross-trace link", telemetry: "present", link: otherTrace, additional: otherTrace, complete: true, verified: true},
+		{name: "optional external link", telemetry: "present", link: otherTrace, issue: "missing_external_span_link", complete: true, verified: true},
+		{name: "incomplete authoritative wait", telemetry: "present", waitFor: "missing", issue: "missing_runtime_wait", verified: true},
+		{name: "telemetry unavailable", telemetry: "unavailable", issue: "telemetry_unavailable", verified: true},
+		{name: "complete graph cannot verify missing proof", telemetry: "present", removeVerification: true, issue: "incomplete_mutation_evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := RuntimeEvidence{Records: slices.Clone(records), TicketVersion: &version}
+			if tc.waitFor != "" {
+				runtime.Records[1].WaitFor = []string{tc.waitFor}
+			}
+			if tc.removeVerification {
+				runtime.Records = slices.Delete(runtime.Records, 6, 7)
+				runtime.Records[6].Parent = "commit"
+			}
+			var spans []Span
+			if tc.telemetry == "present" {
+				spans = append(spans, Span{Ref: source, StartNS: 1, EndNS: 2})
+			}
+			if tc.link != (Ref{}) {
+				spans[0].Links = []Ref{tc.link}
+			}
+			if tc.additional != (Ref{}) {
+				spans = append(spans, Span{Ref: tc.additional, StartNS: 3, EndNS: 4})
+			}
+			view := project(sampleRun, runtime, spans, true, tc.telemetry)
+			explanation := view.Explanation
+			if explanation.Complete != tc.complete || explanation.Outcome != "incident.completed" || explanation.TerminalEvidence != "record:terminal" {
+				t.Fatalf("unexpected explanation %+v", explanation)
+			}
+			mutation := explanation.Mutations[0]
+			if mutation.Verified != tc.verified || (mutation.Outcome == "COMMITTED") != tc.verified || ProveMutation(runtime, "request").Verified != tc.verified {
+				t.Fatalf("unexpected mutation proof %+v", mutation)
+			}
+			for _, code := range []string{"missing_span_link", "missing_external_span_link", "missing_runtime_wait", "telemetry_unavailable", "incomplete_mutation_evidence"} {
+				if hasIssue := slices.ContainsFunc(view.Graph.Issues, func(i Issue) bool { return i.Code == code }); hasIssue != (code == tc.issue) {
+					t.Fatalf("unexpected %s diagnostic: %+v", code, view.Graph.Issues)
+				}
+			}
+			if tc.link != (Ref{}) {
+				if tc.issue != "" && !slices.Contains(view.Graph.Issues, Issue{tc.issue, spanNode(source), spanNode(tc.link)}) {
+					t.Fatal("unresolved link lost its source or target")
+				}
+				wantEdge := tc.additional == tc.link
+				edge := Edge{"span_link|" + spanNode(source) + "|" + spanNode(tc.link), spanNode(source), spanNode(tc.link), "span_link", "otel"}
+				if slices.Contains(view.Graph.Edges, edge) != wantEdge || slices.Contains(explanation.Dependencies, edge) != wantEdge {
+					t.Fatal("unexpected graph or explanation link")
+				}
+			}
+		})
+	}
+}

@@ -88,6 +88,7 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 	}
 	spanStart := len(list)
 	spanNodes := make(map[Ref]int, len(spans))
+	spanTraces := make(map[string]struct{})
 	accepted := make([]int, 0, len(spans))
 	for i, s := range spans {
 		// Conflicting repeated identities are reduced to a canonical payload.
@@ -107,6 +108,7 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 		}
 		list = append(list, timedNode{Node: Node{ID: spanNode(s.Ref)}})
 		spanNodes[s.Ref] = len(list)
+		spanTraces[s.TraceID] = struct{}{}
 		accepted = append(accepted, i)
 	}
 	for slot, i := range accepted {
@@ -194,7 +196,16 @@ func combine(runtime RuntimeEvidence, spans []Span) Graph {
 			}
 		}
 		for _, link := range s.Links {
-			connect(node, resolveSpan(link), "span_link", "otel")
+			target := resolveSpan(link)
+			if target.offset == 0 {
+				// Replay reads one run. Links to traces outside that snapshot
+				// are useful references without requiring another trace read.
+				if _, inSnapshot := spanTraces[link.TraceID]; !inSnapshot {
+					graph.Issues = append(graph.Issues, Issue{"missing_external_span_link", node.id, target.id})
+					continue
+				}
+			}
+			connect(node, target, "span_link", "otel")
 		}
 		if s.RecordID != "" {
 			connect(node, resolveRecord(s.RecordID), "correlation", "otel_claim")
