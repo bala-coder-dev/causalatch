@@ -17,6 +17,7 @@ BASELINE = "5033c6f3066d959596cbc702d62ed6feb90b372e"
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ("code1_benchmark_test.go", "phase5_benchmark_test.go", "reconciliation_benchmark_test.go")
 BENCHMARK = "^Benchmark(Code1|IncidentRuntimeAndStore|Reconciliation)$"
+SMALL_RUN = "^BenchmarkCode1$/^10$"
 
 
 def command(args, cwd, env, output, timeout=240):
@@ -51,7 +52,7 @@ def main():
     artifacts = {
         "baseline": BASELINE, "candidate": candidate, "platform": platform.platform(),
         "go": subprocess.check_output(["go", "version"], text=True).strip(),
-        "gomaxprocs": 2, "iterations_per_sample": 40,
+        "gomaxprocs": 2, "iterations_per_sample": {"small_runtime": 400, "other_cases": 40},
         "fixture_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in FIXTURES},
         "trials": [],
     }
@@ -81,17 +82,22 @@ def main():
             for label in order:
                 tree, tests, _ = binaries[label]
                 log = out / f"pair-{pair}-{label}.log"
+                small_log = out / f"pair-{pair}-{label}-small.log"
                 memory = out / f"pair-{pair}-{label}-memory.txt"
                 args = [str(tests), "-test.run=^$", f"-test.bench={BENCHMARK}",
-                        "-test.benchmem", "-test.benchtime=40x"]
+                        f"-test.skip={SMALL_RUN}", "-test.benchmem", "-test.benchtime=40x"]
                 if platform.system() == "Linux" and Path("/usr/bin/time").exists():
                     args = ["/usr/bin/time", "-v", "-o", str(memory), *args]
                 code = command(args, tree, env, log)
-                metrics = benchmark_metrics(log)
-                ok = code == 0 and len(metrics) == 14
+                small_code = command([str(tests), "-test.run=^$", f"-test.bench={SMALL_RUN}",
+                                      "-test.benchmem", "-test.benchtime=400x"], tree, env, small_log)
+                large, small = benchmark_metrics(log), benchmark_metrics(small_log)
+                metrics = {**large, **small}
+                ok = code == small_code == 0 and len(large) == 10 and len(small) == 4 and len(metrics) == 14
                 print(f"CODE-1 pair {pair} {label}: {'PASS' if ok else 'FAIL'}", flush=True)
                 artifacts["trials"].append({"pair": pair, "revision": label, "pass": ok,
-                                            "exit": code, "raw": log.name, "benchmarks": metrics})
+                                            "exit": code, "raw": log.name, "small_exit": small_code,
+                                            "small_raw": small_log.name, "benchmarks": metrics})
                 report.write_text(json.dumps(artifacts, indent=2), encoding="utf-8")
 
         contention = out / "contention.jsonl"

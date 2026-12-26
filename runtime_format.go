@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -48,10 +49,13 @@ type runtimeRun struct {
 func (f runtimeFormat) run(id string) (runtimeRun, error) {
 	key := []byte(id)
 	records := f.records.Bucket(key)
-	ticket := f.tickets.Get(key)
-	conflict := f.conflicts.Get(key)
-	if f.tickets.Bucket(key) != nil || f.conflicts.Bucket(key) != nil {
-		return runtimeRun{}, malformedRuntime("bucket where runtime metadata value is required")
+	ticket, err := runtimeMetadata(f.tickets, key)
+	if err != nil {
+		return runtimeRun{}, err
+	}
+	conflict, err := runtimeMetadata(f.conflicts, key)
+	if err != nil {
+		return runtimeRun{}, err
 	}
 	if records == nil {
 		if f.records.Get(key) != nil || ticket != nil || conflict != nil {
@@ -68,6 +72,17 @@ func (f runtimeFormat) run(id string) (runtimeRun, error) {
 		version = &v
 	}
 	return runtimeRun{records, version, conflict}, nil
+}
+
+func runtimeMetadata(bucket *bolt.Bucket, key []byte) ([]byte, error) {
+	found, value := bucket.Cursor().Seek(key)
+	if !bytes.Equal(found, key) {
+		return nil, nil
+	}
+	if value == nil {
+		return nil, malformedRuntime("bucket where runtime metadata value is required")
+	}
+	return value, nil
 }
 
 func decodeRuntimeTicket(value []byte) (int, error) {

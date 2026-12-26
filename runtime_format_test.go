@@ -81,7 +81,7 @@ func TestRuntimeFormatDistinguishesMissingAndMalformedEvidence(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.Update(func(tx *bolt.Tx) error {
-		for _, run := range []string{"no-ticket", "bad-ticket", "bad-record"} {
+		for _, run := range []string{"no-ticket", "bad-ticket", "bad-record", "nested-ticket", "nested-conflict"} {
 			if err := putRecord(tx, Record{Run: run, ID: "first", Kind: "operation.started"}); err != nil {
 				return err
 			}
@@ -90,6 +90,12 @@ func TestRuntimeFormatDistinguishesMissingAndMalformedEvidence(t *testing.T) {
 			return err
 		}
 		if err := tx.Bucket(ticketsBucket).Put([]byte("orphan"), []byte{1}); err != nil {
+			return err
+		}
+		if _, err := tx.Bucket(ticketsBucket).CreateBucket([]byte("nested-ticket")); err != nil {
+			return err
+		}
+		if _, err := tx.Bucket(conflictsBucket).CreateBucket([]byte("nested-conflict")); err != nil {
 			return err
 		}
 		if err := tx.Bucket(recordsBucket).Put([]byte("scalar"), []byte("not a run")); err != nil {
@@ -108,7 +114,7 @@ func TestRuntimeFormatDistinguishesMissingAndMalformedEvidence(t *testing.T) {
 		if err != nil || run.ticket != nil {
 			t.Fatal("missing ticket is legitimate evidence", err)
 		}
-		for _, id := range []string{"bad-ticket", "orphan", "scalar"} {
+		for _, id := range []string{"bad-ticket", "orphan", "scalar", "nested-ticket", "nested-conflict"} {
 			if _, err := format.run(id); !errors.Is(err, replay.ErrUnavailable) {
 				t.Fatalf("%s: %v", id, err)
 			}
