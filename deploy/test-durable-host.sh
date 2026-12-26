@@ -59,12 +59,12 @@ boot() {
         -drive "file=$disk,format=raw,if=virtio,cache=none" > "$log" 2>&1 &
     guest=$!
     for second in $(seq 1 90); do
-        if grep -q "^$receipt" "$log"; then
+        if tr -d '\000\r' < "$log" | grep -Fq -- "$receipt"; then
             case "$stage" in
                 before|after|checkpoint-interrupt|checkpoint-cleanup) kill -KILL "$guest" ;;
             esac
             wait "$guest" || case "$stage" in before|after|checkpoint-interrupt|checkpoint-cleanup) : ;; *) cat "$log"; return 1 ;; esac
-            grep "^$receipt" "$log"
+            printf '%s\n' "$receipt"
             return 0
         fi
         if ! kill -0 "$guest" 2>/dev/null; then
