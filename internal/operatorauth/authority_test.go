@@ -59,12 +59,47 @@ func fixture(t *testing.T) (string, string) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux durable files and directory sync")
 	}
-	db := filepath.Join(t.TempDir(), "auth.db")
-	anchor := filepath.Join(t.TempDir(), "anchor")
+	privateDir := func() string {
+		dir := filepath.Join(t.TempDir(), "private")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	db := filepath.Join(privateDir(), "auth.db")
+	anchor := filepath.Join(privateDir(), "anchor")
 	if err := Init(db, anchor); err != nil {
 		t.Fatal(err)
 	}
 	return db, anchor
+}
+
+func TestSessionExpiryRotationAndVerificationProfile(t *testing.T) {
+	path, anchorPath := fixture(t)
+	a, err := Open(path, anchorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	const password = "operator-only fixture passphrase"
+	if a.Change(0, "create", "alice", password) != OK {
+		t.Fatal("create")
+	}
+	elapsed := window
+	a.elapsed = func(time.Time) time.Duration { return elapsed }
+	first, old := a.Login("alice", password, "192.0.2.7", "")
+	second, token := a.Login("alice", password, "192.0.2.7", old)
+	if first != OK || second != OK || token == old || a.Check(old) != Invalid || a.Check(token) != OK {
+		t.Fatal("session did not rotate")
+	}
+	elapsed += lifetime - time.Nanosecond
+	if a.Check(token) != OK {
+		t.Fatal("session expired before its absolute deadline")
+	}
+	elapsed++
+	if a.Check(token) != Invalid {
+		t.Fatal("session survived its deadline")
+	}
 }
 
 func TestAnchorRejectsStaleRosterAndCorruption(t *testing.T) {
