@@ -9,7 +9,9 @@ mkdir -p "$work/root/bin" "$work/root/dev" "$work/root/proc" "$work/root/sys" "$
 cp /bin/busybox.static "$work/root/bin/busybox"
 ln -s busybox "$work/root/bin/sh"
 cp -r /lib/modules "$work/root/lib/"
-if [ "${1:-}" = checkpoint ]; then
+if [ "${1:-}" = auth ]; then
+    CGO_ENABLED=0 go test -c -o "$work/root/auth-test" ./internal/operatorauth
+elif [ "${1:-}" = checkpoint ]; then
     apk --root "$work/root" --initdb --no-cache --no-scripts \
         --repositories-file /etc/apk/repositories --keys-dir /etc/apk/keys add python3 >/dev/null
     cp deploy/checkpoint_resources.py deploy/test-checkpoint-guest.py "$work/root/"
@@ -43,6 +45,7 @@ if [ ! -d /disk/spool ]; then
 fi
 case "$CAUSALATCH_GUEST_STAGE" in
     checkpoint-*) /usr/bin/python3 -B /test-checkpoint-guest.py ;;
+    auth-*) /auth-test -test.v -test.run='^TestOperatorAuthGuestPowerLoss$' ;;
     *) /spool-test -test.v -test.run='^TestDurable(GuestPowerLoss|DedicatedFilesystemQuota)$' ;;
 esac
 $bb poweroff -f
@@ -61,9 +64,9 @@ boot() {
     for second in $(seq 1 90); do
         if tr -d '\000\r' < "$log" | grep -Fq -- "$receipt"; then
             case "$stage" in
-                before|after|checkpoint-interrupt|checkpoint-cleanup) kill -KILL "$guest" ;;
+                before|after|checkpoint-interrupt|checkpoint-cleanup|auth-cut-*) kill -KILL "$guest" ;;
             esac
-            wait "$guest" || case "$stage" in before|after|checkpoint-interrupt|checkpoint-cleanup) : ;; *) cat "$log"; return 1 ;; esac
+            wait "$guest" || case "$stage" in before|after|checkpoint-interrupt|checkpoint-cleanup|auth-cut-*) : ;; *) cat "$log"; return 1 ;; esac
             printf '%s\n' "$receipt"
             return 0
         fi
@@ -77,6 +80,17 @@ boot() {
     cat "$log"
     return 1
 }
+
+if [ "${1:-}" = auth ]; then
+    for point in synced renamed directory-synced database-committed; do
+        disk="$work/auth-$point.img"
+        truncate -s 128M "$disk"
+        mkfs.ext4 -q -F "$disk"
+        boot "auth-cut-$point" "$disk" "CAUSALATCH_GUEST_CUT_auth-cut-$point"
+        boot "auth-recover-$point" "$disk" "CAUSALATCH_GUEST_OK_auth-recover-$point"
+    done
+    exit 0
+fi
 
 if [ "${1:-}" = checkpoint ]; then
     disk="$work/checkpoint.img"

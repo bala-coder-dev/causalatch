@@ -151,6 +151,13 @@ func (a *Authority) startup() error {
 		if data(tx) == nil || sessions(tx) == nil || audit(tx) == nil || tx.Size() > databaseLimit {
 			return ErrState
 		}
+		var inconsistent bool
+		for range tx.Check() {
+			inconsistent = true
+		}
+		if inconsistent || audit(tx).Sequence() > 10000 {
+			return ErrState
+		}
 		var c credentials
 		var h history
 		key := data(tx).Get(saltKey)
@@ -159,6 +166,17 @@ func (a *Authority) startup() error {
 		}
 		copy(a.rateKey[:], key)
 		a.highAtStart = h.High
+		var sequence uint64
+		if err := audit(tx).ForEach(func(key, value []byte) error {
+			sequence++
+			var record auditRecord
+			if len(key) != 8 || binary.BigEndian.Uint64(key) != sequence || decode(value, &record) != nil || record.Sequence != sequence || record.Deployment != c.Deployment || record.Generation > c.Generation || record.UID != 0 || record.Outcome != "committed" {
+				return ErrState
+			}
+			return nil
+		}); err != nil || sequence != audit(tx).Sequence() {
+			return ErrState
+		}
 		if err := sessions(tx).ForEach(func(key, value []byte) error {
 			var s session
 			if len(key) != sha256.Size || decode(value, &s) != nil || !hexID(s.Operator, 16) || !names.MatchString(s.Name) || s.Revision == 0 || s.Expires <= 0 {

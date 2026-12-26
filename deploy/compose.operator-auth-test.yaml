@@ -1,0 +1,6 @@
+services:
+  console-replica:
+    extends:
+      file: compose.console.durable.yaml
+      service: console
+    ports: !override ["127.0.0.1:8091:8090"]

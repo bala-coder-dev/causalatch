@@ -9,7 +9,7 @@ case "$1" in
         ;;
     init)
         shift
-        docker compose "$@" run --rm --no-deps auth operator-auth init
+        docker compose "$@" run --build --rm --no-deps auth operator-auth init
         ;;
     provision)
         shift

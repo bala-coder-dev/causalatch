@@ -2,6 +2,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 const lifetimeSeconds = 8 * 60 * 60
@@ -173,11 +175,17 @@ func (a *auth) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2048)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !utf8.Valid(body) {
+		respond(w, http.StatusBadRequest)
+		return
+	}
+	defer clear(body)
 	var form struct {
 		Username string
 		Password string
 	}
-	decoder := json.NewDecoder(r.Body)
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&form); err != nil || !errors.Is(decoder.Decode(new(any)), io.EOF) {
 		respond(w, 400)

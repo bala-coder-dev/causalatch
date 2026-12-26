@@ -125,8 +125,9 @@ Start the authenticated console and its Docker dependencies from the repository 
 
 Provision a ClickHouse `spool_reader` user and mount its password as a Compose secret before starting the demo. Set `CAUSALATCH_CONSOLE_READER_USERS_FILE` to the ClickHouse user configuration and `CAUSALATCH_DURABLE_READER_FILE` to the matching secret file. The [least-privilege deployment notes](PHASE9_SEC2.md) show how to generate disposable fixtures on Linux and describe the required grant.
 
+The authenticated console also requires the Linux operator authentication authority. Before starting Compose, follow the [operator provisioning and recovery guide](PHASE9_SEC3.md) to initialize its independent state and create an individual account. Use the demo Compose files below in place of the durable Compose files when initializing the demo. Allow the authority's five-minute startup hold to finish before signing in.
+
 ```powershell
-$env:CAUSALATCH_CONSOLE_PASSWORD = Read-Host 'Choose an operator passphrase, at least 16 bytes' -MaskInput
 $env:CAUSALATCH_DEMO_MANIFEST = Join-Path (Get-Location) 'data/console-demo.json'
 $env:OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = 'http://127.0.0.1:4318/v1/traces'
 docker compose -f compose.yaml -f compose.console.yaml up -d --build --wait

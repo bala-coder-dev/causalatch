@@ -230,7 +230,13 @@ func saveAnchor(path string, a anchor, hook func(string) error) error {
 			return err
 		}
 	}
-	return syncDirectory(dir)
+	if err := syncDirectory(dir); err != nil {
+		return err
+	}
+	if hook != nil {
+		return hook("directory-synced")
+	}
+	return nil
 }
 
 func data(tx *bolt.Tx) *bolt.Bucket     { return tx.Bucket([]byte("state")) }
