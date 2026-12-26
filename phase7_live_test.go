@@ -134,7 +134,15 @@ func TestPhase7LiveValidatorWithDuplicateAndReplacement(t *testing.T) {
 	if err != nil || len(rows) != 1 || len(rows[0].Links) != 1 || rows[0].Links[0] != (replay.Ref{TraceID: link.TraceID, SpanID: link.SpanID}) {
 		t.Fatalf("trace projection lost its cross-trace link: %+v, %v", rows, err)
 	}
-	server := httptest.NewServer(replay.Engine{Runtime: incidentReader{filepath.Join(t.TempDir(), "missing.db")}, Telemetry: reader}.Handler())
+	path := filepath.Join(t.TempDir(), "runtime.db")
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(replay.Engine{Runtime: incidentReader{path}, Telemetry: reader}.Handler())
 	defer server.Close()
 	endpoint := server.URL + "/api/v1/incidents/" + id
 	before, _ := requestAPI(t, ctx, client, endpoint, "", http.StatusOK)
