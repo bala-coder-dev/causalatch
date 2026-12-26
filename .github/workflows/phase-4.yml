@@ -48,12 +48,18 @@ jobs:
           echo "CAUSALATCH_CONSOLE_PASSWORD=$password" >> "$GITHUB_ENV"
           echo "CAUSALATCH_CONSOLE_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "CAUSALATCH_CONSOLE_GID=$(id -g)" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_AUTH_ROOT=$dir/auth" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_AUTH_ANCHOR_DIR=$dir/anchor" >> "$GITHUB_ENV"
           echo "CAUSALATCH_DEMO_MANIFEST=$PWD/data/console-demo.json" >> "$GITHUB_ENV"
           echo "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces" >> "$GITHUB_ENV"
       - name: Start Compose and seed demo
         run: |
           mkdir -p data
+          sh deploy/test-operator-auth.sh configure
+          sh deploy/test-operator-auth.sh init -f compose.yaml -f compose.console.yaml
           docker compose -f compose.yaml -f compose.console.yaml up -d --build --wait --wait-timeout 120
+          sh deploy/test-operator-auth.sh provision -f compose.yaml -f compose.console.yaml
+          sh deploy/test-operator-auth.sh wait
           curl --fail --silent --retry 15 --retry-connrefused http://127.0.0.1:13133/
           curl --fail --silent --retry 15 --retry-connrefused http://127.0.0.1:8090/
           go test -count=1 -v . -run '^TestSeedConsoleDemo$'
@@ -122,6 +128,8 @@ jobs:
           echo "CAUSALATCH_CONSOLE_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "CAUSALATCH_CONSOLE_GID=$(id -g)" >> "$GITHUB_ENV"
           echo "CAUSALATCH_CONSOLE_DATA_DIR=$dir/runtime" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_AUTH_ROOT=$dir/auth" >> "$GITHUB_ENV"
+          echo "CAUSALATCH_AUTH_ANCHOR_DIR=$dir/anchor" >> "$GITHUB_ENV"
       - name: Verify Collector configuration and live recovery
         env:
           CAUSALATCH_DURABLE_INTEGRATION: '1'
@@ -133,7 +141,11 @@ jobs:
         env:
           CAUSALATCH_DURABLE_CONSOLE_INTEGRATION: '1'
         run: |
+          sh deploy/test-operator-auth.sh configure
+          sh deploy/test-operator-auth.sh init -f compose.durable.yaml -f compose.console.durable.yaml
           docker compose -f compose.durable.yaml -f compose.console.durable.yaml up -d --build --wait --wait-timeout 120 console
+          sh deploy/test-operator-auth.sh provision -f compose.durable.yaml -f compose.console.durable.yaml
+          sh deploy/test-operator-auth.sh wait
           curl --fail --silent --retry 15 --retry-connrefused --output /dev/null http://127.0.0.1:8090/
           go test -race -count=1 -v . -run '^TestDurableComposeInvestigation$'
       - name: Collect durable service diagnostics

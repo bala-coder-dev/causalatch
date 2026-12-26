@@ -18,6 +18,9 @@ import (
 )
 
 func execute() (result error) {
+	if len(os.Args) > 1 && os.Args[1] == "operator-auth" {
+		return runOperatorAuth(os.Args[2:])
+	}
 	if len(os.Args) > 1 && os.Args[1] == "checkpoint-files" {
 		return checkpointFiles(os.Args[2:], os.Stdin, os.Stdout)
 	}

@@ -4,6 +4,7 @@ import { api, RequestError } from './api'
 
 export function Session({ children }: { children: (signOut: () => void) => ReactNode }) {
   const [signedIn,setSignedIn]=useState<boolean|null>(null)
+  const [username,setUsername]=useState('')
   const [password,setPassword]=useState('')
   const [error,setError]=useState('')
   const [busy,setBusy]=useState(false)
@@ -24,10 +25,10 @@ export function Session({ children }: { children: (signOut: () => void) => React
     if(busy)return
     setBusy(true);setError('')
     try{
-      await api<void>('/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})})
+      await api<void>('/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})})
       setSignedIn(true)
     } catch(e) {
-      setError(e instanceof RequestError&&e.status===401?'The password is incorrect.':e instanceof RequestError?e.message:'Unable to sign in.')
+      setError(e instanceof RequestError&&e.status===401?'Invalid username or password.':e instanceof RequestError?e.message:'Unable to sign in.')
     }finally{setBusy(false);setPassword('')}
   }
   const signOut=useCallback(()=>{
@@ -37,7 +38,9 @@ export function Session({ children }: { children: (signOut: () => void) => React
   if(signedIn)return <>{error&&<p className="notice bad" role="alert">{error}</p>}{children(signOut)}</>
   return <main className="auth-shell"><form onSubmit={submit} className="panel auth-card">
     <span className="mark"><Boxes size={24}/></span><h1>CausaLatch</h1><p>Sign in to the incident console.</p>
-    <label htmlFor="console-password">Console password</label>
+    <label htmlFor="console-username">Username</label>
+    <input id="console-username" autoComplete="username" maxLength={64} required value={username} onChange={e=>setUsername(e.target.value)}/>
+    <label htmlFor="console-password">Password</label>
     <input id="console-password" type="password" autoComplete="current-password" required value={password} onChange={e=>setPassword(e.target.value)}/>
     {error&&<p role="alert" className="notice bad">{error}</p>}
     <button className="button primary" disabled={busy}><LockKeyhole size={15}/>{busy?'Signing in…':'Sign in'}</button>

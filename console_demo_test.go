@@ -139,7 +139,7 @@ func TestDurableComposeInvestigation(t *testing.T) {
 	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
 	endpoint := origin + "/api/v1/incidents/" + run
 	getPhase8(t, client, endpoint, "", http.StatusUnauthorized)
-	login, err := json.Marshal(map[string]string{"password": password})
+	login, err := json.Marshal(map[string]string{"username": "alice", "password": password})
 	if err != nil {
 		t.Fatal(err)
 	}

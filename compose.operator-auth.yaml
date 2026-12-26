@@ -1,0 +1,21 @@
+services:
+  auth:
+    user: "65531:65531"
+    group_add: ["65530"]
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+    command: ["operator-auth", "serve", "-console-uid", "${CAUSALATCH_CONSOLE_UID:-65532}"]
+    volumes:
+      - ${CAUSALATCH_AUTH_ROOT:?set CAUSALATCH_AUTH_ROOT}/state:/auth-state
+      - ${CAUSALATCH_AUTH_ROOT:?set CAUSALATCH_AUTH_ROOT}/public:/auth-public
+      - ${CAUSALATCH_AUTH_ROOT:?set CAUSALATCH_AUTH_ROOT}/admin:/auth-admin
+      - ${CAUSALATCH_AUTH_ANCHOR_DIR:?set CAUSALATCH_AUTH_ANCHOR_DIR}:/auth-anchor
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      core: {soft: 0, hard: 0}
+    mem_limit: 256m
+    restart: unless-stopped

@@ -12,7 +12,8 @@ const repo=fileURLToPath(new URL('../../',import.meta.url))
 test('sign in, inspect the graph and timeline, and follow verified evidence',async({page,request})=>{
   expect((await request.get('/api/v1/incidents')).status()).toBe(401)
   await page.goto('/')
-  await page.getByLabel('Console password').fill(credentials)
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password',{exact:true}).fill(credentials)
   await page.getByRole('button',{name:'Sign in'}).click()
   await expect(page.getByRole('heading',{name:'Incident overview'})).toBeVisible()
   await expect(page.getByText('Total incidents')).toBeVisible()
@@ -42,7 +43,8 @@ test('sign in, inspect the graph and timeline, and follow verified evidence',asy
 
 test('denial, execution failure, unknown evidence and late telemetry remain distinct',async({page})=>{
   await page.goto(`/incidents/${fixture.denied}?view=evidence`)
-  await page.getByLabel('Console password').fill(credentials)
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password',{exact:true}).fill(credentials)
   await page.getByRole('button',{name:'Sign in'}).click()
   await expect(page.getByText('Authorization denied',{exact:true})).toBeVisible()
   await expect(page.getByRole('button',{name:/^committed/})).toHaveCount(0)
@@ -62,7 +64,8 @@ test('denial, execution failure, unknown evidence and late telemetry remain dist
 test('dashboard, graph and timeline stay within a narrow viewport',async({page})=>{
   await page.setViewportSize({width:390,height:844})
   await page.goto('/')
-  await page.getByLabel('Console password').fill(credentials)
+  await page.getByLabel('Username').fill('alice')
+  await page.getByLabel('Password',{exact:true}).fill(credentials)
   await page.getByRole('button',{name:'Sign in'}).click()
   await expect(page.getByRole('row').first()).toBeVisible()
   const width=()=>page.evaluate(()=>document.documentElement.scrollWidth)

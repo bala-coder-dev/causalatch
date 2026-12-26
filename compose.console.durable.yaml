@@ -1,4 +1,8 @@
 services:
+  auth:
+    extends:
+      file: compose.operator-auth.yaml
+      service: auth
   console:
     extends:
       file: compose.console.yaml

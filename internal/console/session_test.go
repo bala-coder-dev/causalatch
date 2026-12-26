@@ -1,21 +1,48 @@
 package console
 
 import (
-	"crypto/sha256"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 )
 
+type testSessions struct {
+	token      string
+	revoked    bool
+	lastSource string
+}
+
+func (s *testSessions) Login(_ context.Context, name, password, source, old string) (int, string) {
+	s.lastSource = source
+	if name != "alice" || password != "a local integration password" {
+		return 401, ""
+	}
+	s.token = strings.Repeat("d", 64)
+	s.revoked = false
+	return 204, s.token
+}
+func (s *testSessions) Check(_ context.Context, token string) int {
+	if token == s.token && !s.revoked {
+		return 204
+	}
+	return 401
+}
+func (s *testSessions) Logout(_ context.Context, token string) int {
+	if token == s.token {
+		s.revoked = true
+	}
+	return 204
+}
 func TestConsoleSessionBoundary(t *testing.T) {
 	const origin = "https://console.example"
-	const pass = "a local integration password"
+	sessions := &testSessions{}
 	api := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
 	assets := fstest.MapFS{"index.html": {Data: []byte("<title>Console</title>")}}
-	handler, err := Handler(api, assets, origin, pass)
+	handler, err := Handler(api, assets, origin, "", sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,13 +61,13 @@ func TestConsoleSessionBoundary(t *testing.T) {
 	if r := call("GET", "/api/v1/incidents", "", "", nil); r.Code != 401 {
 		t.Fatal(r.Code)
 	}
-	if r := call("POST", "/api/v1/session", "https://attacker.example", `{"password":"a local integration password"}`, nil); r.Code != 403 {
+	if r := call("POST", "/api/v1/session", "https://attacker.example", `{"username":"alice","password":"a local integration password"}`, nil); r.Code != 403 {
 		t.Fatal(r.Code)
 	}
 	if r := call("POST", "/api/v1/session", origin, `{"password":"wrong","extra":"private"}`, nil); r.Code != 400 || strings.Contains(r.Body.String(), "private") {
 		t.Fatal(r.Code)
 	}
-	created := call("POST", "/api/v1/session", origin, `{"password":"a local integration password"}`, nil)
+	created := call("POST", "/api/v1/session", origin, `{"username":"alice","password":"a local integration password"}`, nil)
 	cookies := created.Result().Cookies()
 	if created.Code != 204 || len(cookies) != 1 {
 		t.Fatal(created.Code)
@@ -62,32 +89,25 @@ func TestConsoleSessionBoundary(t *testing.T) {
 	if r := call("GET", "/api/v1/incidents", "", "", cookie); r.Code != 401 {
 		t.Fatal(r.Code)
 	}
-	for range 12 {
-		if r := call("POST", "/api/v1/session", origin, `{"password":"wrong"}`, nil); r.Code != 401 {
-			t.Fatal(r.Code)
-		}
-	}
-	if r := call("POST", "/api/v1/session", origin, `{"password":"wrong"}`, nil); r.Code != 429 {
-		t.Fatal(r.Code)
-	}
-	if _, err := Handler(api, assets, "http://shared.example", pass); err == nil {
+	if _, err := Handler(api, assets, "http://shared.example", "", sessions); err == nil {
 		t.Fatal("insecure shared origin accepted")
 	}
 }
 
-func TestSessionExpiry(t *testing.T) {
-	now := time.Now()
-	value := strings.Repeat("a", 64)
-	a := auth{cookie: "session", now: func() time.Time { return now }, sessions: map[[32]byte]time.Time{
-		sha256.Sum256([]byte(value)): now.Add(lifetime),
-	}}
-	req := httptest.NewRequest("GET", "https://console.example/api/v1/incidents", nil)
-	req.AddCookie(&http.Cookie{Name: a.cookie, Value: value})
-	if !a.valid(req) {
-		t.Fatal("new session rejected")
+func TestProxySourceBoundary(t *testing.T) {
+	request := httptest.NewRequest("POST", "https://console.example/api/v1/session", nil)
+	request.RemoteAddr = "192.0.2.9:9000"
+	request.Header.Set("X-Forwarded-For", "198.51.100.7")
+	a := auth{proxy: netip.MustParseAddr("192.0.2.8")}
+	if ip, ok := a.source(request); !ok || ip != "192.0.2.9" {
+		t.Fatal("trusted user supplied source", ip)
 	}
-	now = now.Add(lifetime)
-	if a.valid(req) {
-		t.Fatal("expired session accepted")
+	a.proxy = netip.MustParseAddr("192.0.2.9")
+	if ip, ok := a.source(request); !ok || ip != "198.51.100.7" {
+		t.Fatal("proxy source missing", ip)
+	}
+	request.Header.Add("X-Forwarded-For", "198.51.100.8")
+	if _, ok := a.source(request); ok {
+		t.Fatal("accepted ambiguous proxy source")
 	}
 }

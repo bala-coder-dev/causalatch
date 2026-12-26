@@ -9,11 +9,13 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"causalatch/internal/console"
+	"causalatch/internal/operatorauth"
 	"causalatch/internal/replay"
 	"causalatch/internal/telemetry"
 )
@@ -59,7 +61,13 @@ func serveInvestigation(addr, path, webDir string) error {
 	}
 	handler := engine.Handler()
 	if webDir != "" {
-		handler, err = console.Handler(handler, os.DirFS(webDir), os.Getenv("CAUSALATCH_CONSOLE_ORIGIN"), os.Getenv("CAUSALATCH_CONSOLE_PASSWORD"))
+		socketDir := os.Getenv("CAUSALATCH_AUTH_PUBLIC_DIR")
+		uid, uidErr := strconv.ParseUint(os.Getenv("CAUSALATCH_AUTH_UID"), 10, 32)
+		if socketDir == "" || uidErr != nil || uid == 0 {
+			return errors.New("authenticated investigation requires an operator authentication authority")
+		}
+		client := operatorauth.Client{PublicDir: socketDir, AuthorityUID: uint32(uid)}
+		handler, err = console.Handler(handler, os.DirFS(webDir), os.Getenv("CAUSALATCH_CONSOLE_ORIGIN"), os.Getenv("CAUSALATCH_CONSOLE_PROXY_IP"), client)
 		if err != nil {
 			return err
 		}

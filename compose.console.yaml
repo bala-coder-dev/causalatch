@@ -1,16 +1,23 @@
 services:
+  auth:
+    extends:
+      file: compose.operator-auth.yaml
+      service: auth
   clickhouse:
     volumes:
       - ${CAUSALATCH_CONSOLE_READER_USERS_FILE:-./data/console-reader.xml}:/etc/clickhouse-server/users.d/console-reader.xml:ro
   console:
     user: "${CAUSALATCH_CONSOLE_UID:-65532}:${CAUSALATCH_CONSOLE_GID:-65532}"
+    group_add: ["65530"]
     build:
       context: .
       dockerfile: Dockerfile.console
     command: ["-listen", "0.0.0.0:8090", "-console-dir", "/console", "-db", "/data/causalatch.db"]
     environment:
-      CAUSALATCH_CONSOLE_PASSWORD: ${CAUSALATCH_CONSOLE_PASSWORD:?Set a console password of at least 16 bytes}
       CAUSALATCH_CONSOLE_ORIGIN: ${CAUSALATCH_CONSOLE_ORIGIN:-http://127.0.0.1:8090}
+      CAUSALATCH_CONSOLE_PROXY_IP: ${CAUSALATCH_CONSOLE_PROXY_IP:-}
+      CAUSALATCH_AUTH_PUBLIC_DIR: /auth-public
+      CAUSALATCH_AUTH_UID: "65531"
       CLICKHOUSE_URL: http://clickhouse:8123/
       CLICKHOUSE_USER: spool_reader
       CLICKHOUSE_PASSWORD_FILE: /run/secrets/spool_reader
@@ -19,8 +26,11 @@ services:
       - "127.0.0.1:8090:8090"
     volumes:
       - ./data:/data:ro
+      - ${CAUSALATCH_AUTH_ROOT:?set CAUSALATCH_AUTH_ROOT}/public:/auth-public:ro
     networks: [storage]
     depends_on:
+      auth:
+        condition: service_started
       clickhouse:
         condition: service_healthy
     read_only: true

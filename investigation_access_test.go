@@ -159,7 +159,7 @@ func qualifyDurableInvestigationAccess(t *testing.T, run, consolePassword string
 			t.Fatal(err)
 		}
 		client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
-		payload, err := json.Marshal(map[string]string{"password": consolePassword})
+		payload, err := json.Marshal(map[string]string{"username": "alice", "password": consolePassword})
 		if err != nil {
 			t.Fatal(err)
 		}
