@@ -254,6 +254,29 @@ with (target / "telemetry.db").open("rb") as spool:
 print(f'Mismatch preserved for {restored["binding"]["Endpoint"]} and {restored["binding"]["TableUUID"]}')
 PY
 
+# The source services remain stopped. Challenge the publication path using
+# a separate disposable runtime file, keeping the original evidence untouched.
+orphan_runtime="$root/orphan-runtime.db"
+CAUSALATCH_CHECKPOINT_ORPHAN_RUNTIME="$orphan_runtime" go test -count=1 -v . -run '^TestCheckpointOrphanConflictFixture$'
+sudo sha256sum "$orphan_runtime" "$root/spool/telemetry.db" > "$evidence/orphan-before.sha256"
+sudo rm -- "$root/spool/telemetry.db.checkpoint-fence"
+if "${checkpoint[@]}" backup --project "$project" --binary "$root/causalatch" \
+  --runtime "$orphan_runtime" --spool "$root/spool/telemetry.db" --root "$root/archives" \
+  > "$evidence/orphan-backup-output.txt" 2> "$evidence/orphan-backup.log"; then
+  echo 'Backup accepted orphan conflict metadata' >&2
+  exit 1
+fi
+grep -Fq 'checkpoint conflict without a records bucket' "$evidence/orphan-backup.log"
+test ! -s "$evidence/orphan-backup-output.txt"
+orphan_operation=$(sed -n 's/^checkpoint backup operation \([0-9a-f]\{32\}\)$/\1/p' "$evidence/orphan-backup.log")
+[[ $orphan_operation =~ ^[0-9a-f]{32}$ ]]
+sudo test ! -e "$root/archives/$orphan_operation"
+sudo test ! -e "$root/catalog/$orphan_operation.json"
+sudo test -d "$root/archives/.checkpoint-operation-$orphan_operation/stage"
+test -z "$(sudo ls -A "$root/archives/.checkpoint-operation-$orphan_operation/stage")"
+sudo sha256sum -c "$evidence/orphan-before.sha256" | tee "$evidence/orphan-integrity.txt"
+"${checkpoint[@]}" cleanup --root "$root/archives" --id "$orphan_operation" --apply | tee "$evidence/orphan-cleanup.txt"
+
 sudo python3 -B - "$root" <<'PY' | tee "$evidence/final-resource-accounting.txt"
 import json, sys
 from pathlib import Path

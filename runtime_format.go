@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	"causalatch/internal/replay"
 	bolt "go.etcd.io/bbolt"
@@ -57,6 +58,11 @@ func (f runtimeFormat) run(id string) (runtimeRun, error) {
 	if err != nil {
 		return runtimeRun{}, err
 	}
+	if conflict != nil {
+		if err := validateConflictMarker(conflict); err != nil {
+			return runtimeRun{}, err
+		}
+	}
 	if records == nil {
 		if f.records.Get(key) != nil || ticket != nil || conflict != nil {
 			return runtimeRun{}, malformedRuntime("run metadata without a records bucket")
@@ -72,6 +78,30 @@ func (f runtimeFormat) run(id string) (runtimeRun, error) {
 		version = &v
 	}
 	return runtimeRun{records, version, conflict}, nil
+}
+
+// Historical writers stored plain-text warnings. Keep their contents opaque.
+func validateConflictMarker(value []byte) error {
+	if len(value) == 0 || !utf8.Valid(value) || bytes.IndexByte(value, 0) >= 0 {
+		return malformedRuntime("invalid conflict warning encoding")
+	}
+	return nil
+}
+
+// A records-driven scan cannot discover orphan entries in this bucket.
+func (f runtimeFormat) validateConflicts() error {
+	return f.conflicts.ForEach(func(key, value []byte) error {
+		if !replay.ValidID(string(key), 16) {
+			return malformedRuntime("invalid conflict run key")
+		}
+		if err := validateConflictMarker(value); err != nil {
+			return err
+		}
+		if f.records.Bucket(key) == nil {
+			return malformedRuntime("checkpoint conflict without a records bucket")
+		}
+		return nil
+	})
 }
 
 func runtimeMetadata(bucket *bolt.Bucket, key []byte) ([]byte, error) {

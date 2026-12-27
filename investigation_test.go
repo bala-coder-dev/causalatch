@@ -275,6 +275,9 @@ func TestInvestigationStructuralFailuresNeverReachWarehouse(t *testing.T) {
 		{"orphan-ticket", false, func(tx *bolt.Tx) error {
 			return tx.Bucket(recordsBucket).DeleteBucket([]byte(run))
 		}},
+		{"malformed-conflict", false, func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(run), []byte{0xff})
+		}},
 		{"bad-late-record", false, func(tx *bolt.Tx) error {
 			_, err := tx.Bucket(recordsBucket).Bucket([]byte(run)).CreateBucket([]byte("zzz"))
 			return err

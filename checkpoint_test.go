@@ -4,14 +4,126 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"causalatch/internal/replay"
 	"causalatch/internal/storefence"
+	"causalatch/internal/telemetry"
 	bolt "go.etcd.io/bbolt"
 )
+
+const historicalConflictWarning = "Conflicting telemetry IDs were received. The first record was retained."
+
+func TestCheckpointRejectsMalformedConflictMetadata(t *testing.T) {
+	const orphan = "afffd234567890ab1234567890abcdef"
+	var queries atomic.Int32
+	warehouse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		if strings.HasPrefix(r.URL.Query().Get("query"), "SELECT count()") {
+			_, _ = io.WriteString(w, "0\n")
+			return
+		}
+		_, _ = io.WriteString(w, "e0239fcf-51eb-4bf4-8f5f-4361171881ef\n")
+	}))
+	defer warehouse.Close()
+	tests := []struct {
+		name   string
+		change func(*bolt.Tx) error
+	}{
+		{"orphan scalar", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(orphan), []byte(historicalConflictWarning))
+		}},
+		{"orphan nested bucket", func(tx *bolt.Tx) error {
+			_, err := tx.Bucket(conflictsBucket).CreateBucket([]byte(orphan))
+			return err
+		}},
+		{"empty marker", func(tx *bolt.Tx) error { return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{}) }},
+		{"invalid UTF-8 marker", func(tx *bolt.Tx) error { return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{0xff}) }},
+		{"embedded NUL marker", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte("conflict\x00warning"))
+		}},
+		{"noncanonical key", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte("not-a-run"), []byte(historicalConflictWarning))
+		}},
+		{"nested bucket on existing run", func(tx *bolt.Tx) error {
+			_, err := tx.Bucket(conflictsBucket).CreateBucket([]byte(reconcileRun))
+			return err
+		}},
+		{"scalar instead of records bucket", func(tx *bolt.Tx) error {
+			if err := tx.Bucket(recordsBucket).Put([]byte(orphan), []byte("not a run bucket")); err != nil {
+				return err
+			}
+			return tx.Bucket(conflictsBucket).Put([]byte(orphan), []byte(historicalConflictWarning))
+		}},
+		{"missing records bucket", func(tx *bolt.Tx) error {
+			if err := tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte(historicalConflictWarning)); err != nil {
+				return err
+			}
+			return tx.DeleteBucket(recordsBucket)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, runtime := reconciliationFixture(t, false, "")
+			if err := db.Update(tc.change); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			spool := filepath.Join(t.TempDir(), "telemetry.db")
+			spoolDB, err := telemetry.OpenSpool(spool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := spoolDB.PrepareDelivery(t.Context(), telemetry.ClickHouse{URL: warehouse.URL, Client: warehouse.Client()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := spoolDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before := make(map[string][]byte)
+			for _, path := range []string{runtime, spool} {
+				if err := os.WriteFile(path+storefence.Suffix, []byte("checkpoint"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				before[path], err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			stage := t.TempDir()
+			var output bytes.Buffer
+			queryCount := queries.Load()
+			err = checkpointFiles([]string{"-runtime", runtime, "-spool", spool, "-capture", stage}, bytes.NewReader(nil), &output)
+			if !errors.Is(err, replay.ErrUnavailable) {
+				t.Errorf("expected runtime storage rejection, got %v", err)
+			}
+			entries, listErr := os.ReadDir(stage)
+			if listErr != nil || len(entries) != 0 || output.Len() != 0 {
+				t.Errorf("failed capture left output: %d staged files, %d output bytes, directory error %v", len(entries), output.Len(), listErr)
+			}
+			if queries.Load() != queryCount {
+				t.Error("failed capture queried the warehouse")
+			}
+			for path, original := range before {
+				after, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(original, after) {
+					t.Fatal("failed capture modified source evidence", err)
+				}
+			}
+		})
+	}
+}
 
 func TestCheckpointRuntimeFixture(t *testing.T) {
 	path := os.Getenv("CAUSALATCH_CHECKPOINT_RUNTIME")
@@ -33,7 +145,27 @@ func TestCheckpointRuntimeFixture(t *testing.T) {
 		if err := bucket.Delete([]byte(replay.VerificationRecordID)); err != nil {
 			return err
 		}
-		return bucket.Delete([]byte("terminal"))
+		if err := bucket.Delete([]byte("terminal")); err != nil {
+			return err
+		}
+		return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte(historicalConflictWarning))
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckpointOrphanConflictFixture(t *testing.T) {
+	path := os.Getenv("CAUSALATCH_CHECKPOINT_ORPHAN_RUNTIME")
+	if path == "" {
+		t.Skip("Compose fixture")
+	}
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte(historicalConflictWarning))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +201,18 @@ func TestCheckpointRestoredRuntime(t *testing.T) {
 	if path == "" {
 		t.Skip("Compose fixture")
 	}
+	db, err := openCheckpointDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := snapshot(db, reconcileRun)
+	if err = errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(view.Warnings, historicalConflictWarning) {
+		t.Fatal("restore changed the legacy conflict warning", view.Warnings)
+	}
+	t.Log("valid legacy conflict warning restored byte for byte")
 	engine := replay.Engine{Runtime: incidentReader{path: path}}
 	for run, outcome := range map[string]string{reconcileRun: "UNKNOWN", "afffd234567890ab1234567890abcdef": "COMMITTED"} {
 		result, err := engine.Replay(context.Background(), run)
@@ -101,6 +245,12 @@ func TestStrictRuntimeConsumersShareFormatWithoutPromotingUnknown(t *testing.T) 
 		{"missing legacy runs bucket", func(tx *bolt.Tx) error { return tx.DeleteBucket(runsBucket) }, replay.ErrUnavailable},
 		{"malformed ticket", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Put([]byte(reconcileRun), []byte{1, 2}) }, replay.ErrUnavailable},
 		{"missing ticket", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Delete([]byte(reconcileRun)) }, nil},
+		{"valid conflict warning", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte(historicalConflictWarning))
+		}, nil},
+		{"malformed conflict warning", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{0xff})
+		}, replay.ErrUnavailable},
 		{"contradictory version", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Put([]byte(reconcileRun), []byte{9}) }, nil},
 		{"record identity mismatch", func(tx *bolt.Tx) error {
 			b := tx.Bucket(recordsBucket).Bucket([]byte(reconcileRun))

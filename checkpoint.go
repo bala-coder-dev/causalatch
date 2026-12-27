@@ -128,18 +128,18 @@ func validateCheckpointRuntime(tx *bolt.Tx) error {
 	}); err != nil {
 		return err
 	}
+	if err := format.validateConflicts(); err != nil {
+		return err
+	}
 	return format.records.ForEach(func(key, value []byte) error {
 		if value != nil || !replay.ValidID(string(key), 16) {
 			return malformedRuntime("invalid checkpoint run entry")
 		}
 		// Missing or conflicting proof is legitimate evidence. Validate its
 		// encoding and identity without interpreting or repairing the outcome.
-		id := string(key)
-		run, err := format.run(id)
-		if err != nil {
-			return err
-		}
-		_, err = run.scan(context.Background(), id, true, nil)
+		// Both metadata buckets have already been validated independently.
+		run := runtimeRun{records: format.records.Bucket(key)}
+		_, err := run.scan(context.Background(), string(key), true, nil)
 		return err
 	})
 }
