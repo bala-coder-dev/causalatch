@@ -29,7 +29,7 @@ COUNTERS = (
     "/proc/pressure/memory", "/sys/fs/cgroup/cpu.stat", "/sys/fs/cgroup/io.stat", "/sys/fs/cgroup/memory.events",
 )
 TRACE_CALLS = ("fdatasync", "fsync", "pwrite64")
-TRACE_ROW = re.compile(r"-(\d+)\s+\[\d+\].*?\s(\d+\.\d+):\s+sys_(enter|exit)_(\w+):")
+TRACE_ROW = re.compile(r"-(\d+)\s+\[\d+\].*?\s(\d+\.\d+):\s+sys_(?:(enter|exit)_(\w+):|(\w+)(\(|\s+->))")
 GC_ROW = re.compile(r"^gc \d+ @[^\n]+?: ([\d.]+)\+[\d.]+\+([\d.]+) ms clock", re.M)
 LAUNCH = "import os,sys; fd=int(sys.argv[1]); go=os.read(fd,1); os.close(fd); go or sys.exit(125); os.execv(sys.argv[2],sys.argv[2:])"
 
@@ -77,7 +77,10 @@ def trace_metrics(text):
     outstanding = {}
     durations = {name: [] for name in TRACE_CALLS}
     incomplete = 0
-    for pid, instant, event, name in TRACE_ROW.findall(text):
+    for pid, instant, event, name, pretty_name, pretty_marker in TRACE_ROW.findall(text):
+        if pretty_name:
+            name = pretty_name
+            event = "enter" if pretty_marker == "(" else "exit"
         if name not in durations:
             continue
         key = pid, name
@@ -326,7 +329,7 @@ def main():
     collect_args = sub.add_parser("collect")
     collect_args.add_argument("binary", type=Path)
     collect_args.add_argument("out", type=Path)
-    collect_args.add_argument("--draw", type=int, choices=(1, 2), required=True)
+    collect_args.add_argument("--draw", type=int, choices=(1, 2, 3), required=True)
     report_args = sub.add_parser("summarize")
     report_args.add_argument("out", type=Path)
     report_args.add_argument("inputs", type=Path, nargs="+")
