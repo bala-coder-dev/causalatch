@@ -200,6 +200,8 @@ func TestInvestigationCompletenessRequiresInScopeCausality(t *testing.T) {
 		name, issue, telemetry string
 		link, additional       Ref
 		waitFor                string
+		missingParent          bool
+		conflictingSpan        bool
 		removeVerification     bool
 		complete, verified     bool
 	}{
@@ -211,6 +213,8 @@ func TestInvestigationCompletenessRequiresInScopeCausality(t *testing.T) {
 		{name: "valid cross-trace link", telemetry: "present", link: otherTrace, additional: otherTrace, complete: true, verified: true},
 		{name: "optional external link", telemetry: "present", link: otherTrace, issue: "missing_external_span_link", complete: true, verified: true},
 		{name: "incomplete authoritative wait", telemetry: "present", waitFor: "missing", issue: "missing_runtime_wait", verified: true},
+		{name: "missing runtime parent outside mutation proof", telemetry: "present", missingParent: true, issue: "missing_runtime_parent", verified: true},
+		{name: "contradictory span identity", telemetry: "present", conflictingSpan: true, issue: "conflicting_span_identity", verified: true},
 		{name: "telemetry unavailable", telemetry: "unavailable", issue: "telemetry_unavailable", verified: true},
 		{name: "complete graph cannot verify missing proof", telemetry: "present", removeVerification: true, issue: "incomplete_mutation_evidence"},
 	} {
@@ -223,6 +227,9 @@ func TestInvestigationCompletenessRequiresInScopeCausality(t *testing.T) {
 				runtime.Records = slices.Delete(runtime.Records, 6, 7)
 				runtime.Records[6].Parent = "commit"
 			}
+			if tc.missingParent {
+				runtime.Records = append(runtime.Records, Record{ID: "retry", Kind: "retry.scheduled", Parent: "missing", Sequence: 9, AtMS: 9})
+			}
 			var spans []Span
 			if tc.telemetry == "present" {
 				spans = append(spans, Span{Ref: source, StartNS: 1, EndNS: 2})
@@ -233,16 +240,23 @@ func TestInvestigationCompletenessRequiresInScopeCausality(t *testing.T) {
 			if tc.additional != (Ref{}) {
 				spans = append(spans, Span{Ref: tc.additional, StartNS: 3, EndNS: 4})
 			}
+			if tc.conflictingSpan {
+				spans = append(spans, Span{Ref: source, StartNS: 1, EndNS: 3})
+			}
 			view := project(sampleRun, runtime, spans, true, tc.telemetry)
 			explanation := view.Explanation
 			if explanation.Complete != tc.complete || explanation.Outcome != "incident.completed" || explanation.TerminalEvidence != "record:terminal" {
 				t.Fatalf("unexpected explanation %+v", explanation)
 			}
 			mutation := explanation.Mutations[0]
-			if mutation.Verified != tc.verified || (mutation.Outcome == "COMMITTED") != tc.verified || ProveMutation(runtime, "request").Verified != tc.verified {
+			wantOutcome := "UNKNOWN"
+			if tc.verified {
+				wantOutcome = "COMMITTED"
+			}
+			if mutation.Verified != tc.verified || mutation.Outcome != wantOutcome || ProveMutation(runtime, "request").Verified != tc.verified {
 				t.Fatalf("unexpected mutation proof %+v", mutation)
 			}
-			for _, code := range []string{"missing_span_link", "missing_external_span_link", "missing_runtime_wait", "telemetry_unavailable", "incomplete_mutation_evidence"} {
+			for _, code := range []string{"missing_span_link", "missing_external_span_link", "missing_runtime_wait", "missing_runtime_parent", "conflicting_span_identity", "telemetry_unavailable", "incomplete_mutation_evidence"} {
 				if hasIssue := slices.ContainsFunc(view.Graph.Issues, func(i Issue) bool { return i.Code == code }); hasIssue != (code == tc.issue) {
 					t.Fatalf("unexpected %s diagnostic: %+v", code, view.Graph.Issues)
 				}

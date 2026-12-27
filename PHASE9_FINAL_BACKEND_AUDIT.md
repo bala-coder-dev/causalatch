@@ -157,3 +157,29 @@ Both complete workflows passed on the exact candidate SHA. [Telemetry CI](https:
 | Phase 9 paired qualification | Phase 5 at 10K spans, Phase 7 at 20K spans, and Phase 8 restart during active reads each passed all three trials on both the historical qualification comparator `887c134967ffb3c1b349b9812a13cbef6323aa50` and the final candidate, for 18 successful workload runs. [Trial evidence](https://github.com/bala-coder-dev/causalatch/actions/runs/51925007889/artifacts/17903228306) |
 
 Live bbolt and ClickHouse reads still lack a shared transaction. Existing investigation-only checkpoint and single-operator console constraints apply. The audit's other findings remain outside this P1 correction.
+
+## 14. Post-PERF-GATE-01 backend review
+
+This review starts at `4780aee443fdd41e7e1f93c01c7d21d9d7949bf7`. Sections 1–13 describe earlier snapshots. In particular, the single shared password and the table-wide reader grant in those sections predate SEC-2 and SEC-3.
+
+### DI-2 causal completeness
+
+The original fixture exposed a real classification error. Graph projection diagnosed `missing_span_link`, and the explanation ignored that diagnosis. Commit `5b9b8d696b2c3c3f6984d7452840ddfef6744883` already corrects both sides on this branch. `combine` distinguishes absent targets in observed traces from references outside the run's telemetry snapshot. `project` treats the first as a completeness failure. This review retains that implementation and extends regression coverage for missing runtime parents, conflicting span identities and the exact `UNKNOWN` mutation outcome when independent verification is absent.
+
+`explanation.complete` is relative to a single bounded investigation read. It requires authoritative runtime evidence with one uncontradicted terminal record, spans from a successful telemetry read or deliberately disabled telemetry, resolved proof for recorded mutation requests, and agreement between the latest commit and the observed ticket version. Missing runtime parents or waits, missing span parents or in-scope link targets, parent cycles and conflicting span, seed or mutation identities prevent completeness. An OpenTelemetry target is in scope when at least one span from its trace appears in the snapshot. An absent target in that trace emits `missing_span_link`. A target in an entirely absent trace emits `missing_external_span_link`, with no inferred edge or additional warehouse query. A resolved cross-trace link remains an edge. Completeness cannot establish that unseen, unreferenced evidence was ever emitted or that both stores were observed atomically.
+
+The authoritative terminal outcome and independent verified mutation proof can remain valid when the graph is incomplete. Conversely, a graph with all its links resolved cannot supply a missing bbolt proof. Required evidence read failures still follow the API error path. In particular, a missing configured runtime store prevents warehouse access and returns `503` without an ETag. A healthy store with a missing incident remains a separate case. Telemetry outage can return runtime evidence with completeness false and no ETag.
+
+### Finding dispositions
+
+| Finding | Classification | Basis and boundary |
+| --- | --- | --- |
+| DI-1 | Remediated | Read-only runtime open and structural validation precede warehouse and validator handling. The runtime-store regression removes and restores a real bbolt file and checks status, validator, body and storage side effects. |
+| SEC-1 | Remediated | The durable console selects `spool_reader` via a private mounted password file. The grant lists the ten replay columns in `causalatch.spans`. The packaged tests exercise the real principal and denials for writes, unrelated data and administration. |
+| PERF-1 | Accepted limitation | Writer ownership is transaction-scoped and the live reader lock budget is 300 ms. Long exclusive locks can still yield `503` without an ETag. Slow storage and kernel I/O remain outside that lock-wait bound. |
+| REL-1 | Accepted limitation | Durable admission and warehouse delivery have distinct signals. Delivery metrics include retry, backlog, capacity and quarantine. Legacy pending batches can have unknown age, and a busy or unavailable spool can make a scrape fail. |
+| REL-2 | Accepted limitation | The durable ownership journal and guarded cleanup cover interrupted operations with provable ownership. Ambiguous or legacy resources require manual inventory. Cleanup is operator-controlled and ordinary deletion does not sanitize media. |
+| SEC-2, original operator finding | Separate future engineering task for broader deployments | SEC-3 supplies individual identities, revocable sessions and shared restart-safe throttling. A highly available authority and phishing-resistant authentication are outside the qualified single-authority deployment. |
+| CODE-1 | Accepted limitation | Live reads, reconciliation and checkpoint validation share transaction-scoped runtime-format handling. Live tolerance for a missing legacy `runs` bucket is intentional. Recovery paths retain stricter policies. Structural failure discards partial evidence. |
+
+The deployment boundary remains single-node authoritative storage with investigation-only restore. Cross-store reads are fresh but cannot provide a common bbolt/ClickHouse transaction. The 8 MiB and 20,000-record limits and the accepted PERF-GATE-01 policy apply. This review introduces no production execution-path changes.
