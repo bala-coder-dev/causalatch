@@ -228,7 +228,7 @@ jobs:
           go-version-file: go.mod
       - name: Qualify full checkpoint and isolated restore
         run: |
-          python3 -B -m unittest discover -s deploy -p test_checkpoint_resources.py
+          python3 -B -m unittest discover -s deploy -p 'test_checkpoint*.py'
           CHECKPOINT_TEST_OUTPUT="$RUNNER_TEMP/checkpoint-evidence" bash deploy/test-checkpoint.sh
       - name: Reboot Linux guest during checkpoint and cleanup
         shell: bash

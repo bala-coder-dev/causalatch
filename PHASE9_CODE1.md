@@ -22,6 +22,8 @@ The independent review reproduction at `7a68609` used real bbolt runtime and bou
 
 Conflict warnings have a separate 4,096-byte limit, checked before scanning the contents. The historical writer introduced in `b09878b` emitted a fixed 71-byte warning, and `903dc0e` removed that write path. The cap preserves the historical bytes and the existing 8 MiB and 20,000-record limits. Oversized warnings are invalid storage in targeted reads and checkpoint validation.
 
+The capture wrapper checks helper status before interpreting its receipt. A complete receipt from a running helper is provisional because the helper holds the bbolt locks until the warehouse snapshot finishes. The wrapper then closes the helper pipes and requires a successful exit before writing the manifest or seal. On a failed exit the helper's inherited stderr retains the original storage error, and the wrapper reports its exit status. A successful exit with an empty, incomplete, or malformed receipt is reported separately.
+
 Validation borrows existing bbolt transactions. Runtime writer lifetimes, lifecycle lock order, file identity checks, the 300 ms live lock budget, reconciliation's write preflight and proof recheck, and checkpoint fences and bbolt page checks retain their existing owners. SEC-3 gates requests before evidence access. Fresh evidence is still required for conditional replies. Warehouse/spool identity and recovery have their own validation paths.
 
 ## Reproduction

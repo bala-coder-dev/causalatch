@@ -177,6 +177,35 @@ def capture(args):
         capture_owned(args, op)
 
 
+def read_capture_receipt(helper):
+    # The Go helper flushes one line, then holds its bbolt locks until stdin
+    # closes. A final wait here would deadlock the successful handshake.
+    limit = 1 << 20
+    receipt = helper.stdout.readline(limit + 1)
+    status = helper.poll()
+    require(status in (None, 0), f"bbolt checkpoint helper failed (exit status {status})")
+    require(receipt, "bbolt checkpoint helper returned no metadata receipt")
+    require(len(receipt) <= limit and receipt.endswith(b"\n"),
+            "bbolt checkpoint helper returned an incomplete or oversized metadata receipt")
+    try:
+        metadata = json.loads(receipt)
+    except (ValueError, RecursionError) as err:
+        raise ValueError("bbolt checkpoint helper returned malformed JSON metadata") from err
+    require(isinstance(metadata, dict) and set(metadata) == {"RuntimeTx", "SpoolTx", "Spool"}
+            and all(type(metadata[key]) is int and metadata[key] >= 0 for key in ("RuntimeTx", "SpoolTx")),
+            "bbolt checkpoint helper returned invalid metadata fields")
+    spool = metadata["Spool"]
+    counters = {"Identities", "OutstandingSpans", "OutstandingBytes"}
+    require(isinstance(spool, dict) and set(spool) == counters | {"Endpoint", "TableUUID", "Mismatch"}
+            and isinstance(spool["Endpoint"], str) and spool["Endpoint"]
+            and isinstance(spool["TableUUID"], str) and TABLE_UUID.fullmatch(spool["TableUUID"])
+            and type(spool["Mismatch"]) is bool
+            and all(type(spool[key]) is int and spool[key] >= 0 for key in counters),
+            "bbolt checkpoint helper returned an invalid spool receipt")
+    require(helper.poll() is None, "bbolt checkpoint helper exited before the warehouse snapshot")
+    return metadata
+
+
 def capture_owned(args, op):
     stage, token, name = op.stage, op.token, op.container
     volume, normalizer, endpoint = fence_source(args, op)
@@ -184,7 +213,7 @@ def capture_owned(args, op):
            "-capture", str(stage)]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **inherited_owner()) as bolts:
         try:
-            metadata = json.loads(bolts.stdout.readline())
+            metadata = read_capture_receipt(bolts)
             require(metadata["Spool"]["Endpoint"] == endpoint,
                     "source endpoint differs from the original spool binding")
             write(stage / "telemetry.db.initialized", b"")
@@ -201,8 +230,12 @@ def capture_owned(args, op):
             finally:
                 stop_warehouse(op)
         finally:
+            bolts.stdout.close()
             bolts.stdin.close()
-        require(bolts.wait() == 0, "bbolt checkpoint failed")
+            # A failed helper takes precedence over its empty or partial
+            # receipt. Its original stderr is inherited by this command.
+            status = bolts.wait()
+            require(status == 0, f"bbolt checkpoint helper failed (exit status {status})")
     manifest = {"format": 1, "id": token, "created_ns": time.time_ns(), "binding": metadata,
                 "normalizer_image": normalizer, "clickhouse_version": VERSION,
                 "clickhouse_image": op.image, "ddl": ddl, "logical": logical,

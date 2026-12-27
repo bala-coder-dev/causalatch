@@ -267,6 +267,11 @@ if "${checkpoint[@]}" backup --project "$project" --binary "$root/causalatch" \
   exit 1
 fi
 grep -Fq 'checkpoint conflict without a records bucket' "$evidence/orphan-backup.log"
+grep -Fq 'bbolt checkpoint helper failed (exit status 1)' "$evidence/orphan-backup.log"
+if grep -Fq 'Expecting value:' "$evidence/orphan-backup.log"; then
+  echo 'Helper failure was reported as a JSON parsing error' >&2
+  exit 1
+fi
 test ! -s "$evidence/orphan-backup-output.txt"
 orphan_operation=$(sed -n 's/^checkpoint backup operation \([0-9a-f]\{32\}\)$/\1/p' "$evidence/orphan-backup.log")
 [[ $orphan_operation =~ ^[0-9a-f]{32}$ ]]
