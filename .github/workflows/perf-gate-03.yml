@@ -1,0 +1,83 @@
+name: PERF-GATE-03 hosted A-A control
+
+on:
+  push:
+    branches: [experiment/perf-gate-03-hosted-runner]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7bd5ecc2550b6292fa159fe5b8dbb7ba4e850fd8
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build the single corrected benchmark executable
+        env:
+          CGO_ENABLED: '0'
+          GOMAXPROCS: '2'
+          GOWORK: 'off'
+        run: |
+          mkdir -p "$RUNNER_TEMP/benchmark"
+          go test -trimpath -buildvcs=false -c -o "$RUNNER_TEMP/benchmark/causalatch.test" .
+          sha256sum phase5_benchmark_test.go reconciliation_benchmark_test.go reconciliation_test.go incident_test.go > "$RUNNER_TEMP/benchmark/fixtures.sha256"
+          cd "$RUNNER_TEMP/benchmark"
+          sha256sum causalatch.test > executable.sha256
+          go version -m causalatch.test > buildinfo.txt
+          printf 'image=%s\nimage_version=%s\n' "$ImageOS" "$ImageVersion" >> buildinfo.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-03-executable
+          path: ${{ runner.temp }}/benchmark
+          if-no-files-found: error
+
+  hosted-control:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        draw: [1, 2]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: perf-gate-03-executable
+          path: ${{ runner.temp }}/benchmark
+      - name: Verify executable and stop idle container services
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cd "$RUNNER_TEMP/benchmark"
+          sha256sum -c executable.sha256
+          chmod 0755 causalatch.test
+          cp ./*.sha256 buildinfo.txt "$RUNNER_TEMP/evidence/"
+          if systemctl is-active --quiet docker; then
+            docker ps --quiet > "$RUNNER_TEMP/evidence/active-containers.txt"
+            if test -s "$RUNNER_TEMP/evidence/active-containers.txt"; then exit 1; fi
+          fi
+          for unit in docker.socket docker.service containerd.service; do
+            if systemctl is-active --quiet "$unit"; then sudo systemctl stop "$unit"; fi
+          done
+          systemctl show -p Id -p ActiveState docker.socket docker.service containerd.service > "$RUNNER_TEMP/evidence/container-services.txt"
+          if grep -xq 'ActiveState=active' "$RUNNER_TEMP/evidence/container-services.txt"; then exit 1; fi
+      - name: Collect all 12 alternating matched blocks
+        env:
+          GOMAXPROCS: '2'
+          GOWORK: 'off'
+        run: |
+          python3 -B deploy/perf_gate_03.py collect "$RUNNER_TEMP/benchmark/causalatch.test" "$RUNNER_TEMP/evidence" --draw ${{ matrix.draw }}
+      - name: Retain raw evidence and incomplete samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-gate-03-draw-${{ matrix.draw }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
