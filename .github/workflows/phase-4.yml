@@ -207,8 +207,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Compare CODE-1 against accepted SEC-3 and qualify PERF-1 contention
-        run: python3 deploy/qualify_code1.py --out "$RUNNER_TEMP/code1"
+      - name: Test benchmark qualification exit statuses
+        run: python3 -B -m unittest discover -s deploy -p test_qualify_code1.py
+      - name: Functional benchmark executions and PERF-1 contention
+        run: python3 deploy/qualify_code1.py --out "$RUNNER_TEMP/code1" --collect-only
+      - name: Enforce the 10 percent performance ceiling
+        if: always()
+        run: python3 deploy/qualify_code1.py --out "$RUNNER_TEMP/code1" --evaluate
       - name: Preserve paired benchmark and contention evidence
         if: always()
         uses: actions/upload-artifact@v4
