@@ -80,7 +80,11 @@ func TestCheckpointRejectsMalformedConflictMetadata(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			spool := filepath.Join(t.TempDir(), "telemetry.db")
+			spoolDir := filepath.Join(t.TempDir(), "spool")
+			if err := os.Mkdir(spoolDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			spool := filepath.Join(spoolDir, "telemetry.db")
 			spoolDB, err := telemetry.OpenSpool(spool)
 			if err != nil {
 				t.Fatal(err)
