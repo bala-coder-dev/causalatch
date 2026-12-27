@@ -6,11 +6,38 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"causalatch/internal/replay"
 	bolt "go.etcd.io/bbolt"
 )
+
+func TestConflictWarningByteLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   []byte
+		failure string
+	}{
+		{"historical warning", []byte(historicalConflictWarning), ""},
+		{"maximum UTF-8 bytes", []byte(strings.Repeat("é", maxConflictWarningBytes/2)), ""},
+		{"one byte over", bytes.Repeat([]byte{'a'}, maxConflictWarningBytes+1), "exceeds"},
+		{"oversized invalid UTF-8", bytes.Repeat([]byte{0xff}, maxConflictWarningBytes+1), "exceeds"},
+		{"invalid UTF-8", []byte{0xff}, "encoding"},
+		{"embedded NUL", []byte{'a', 0, 'b'}, "encoding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateConflictMarker(tc.value)
+			if tc.failure == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, replay.ErrUnavailable) || !strings.Contains(err.Error(), tc.failure) {
+				t.Fatalf("expected %s validation failure, got %v", tc.failure, err)
+			}
+		})
+	}
+}
 
 func TestRuntimeFormatCompatibility(t *testing.T) {
 	tests := []struct {

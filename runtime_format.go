@@ -13,6 +13,10 @@ import (
 
 const runtimeEvidenceBytes = 8 << 20
 
+// Conflict warnings are legacy human-readable metadata, with a separate cap
+// from the runtime record budget.
+const maxConflictWarningBytes = 4 << 10
+
 type runtimeFormatPolicy uint8
 
 const (
@@ -82,6 +86,9 @@ func (f runtimeFormat) run(id string) (runtimeRun, error) {
 
 // Historical writers stored plain-text warnings. Keep their contents opaque.
 func validateConflictMarker(value []byte) error {
+	if len(value) > maxConflictWarningBytes {
+		return malformedRuntime(fmt.Sprintf("conflict warning exceeds %d bytes", maxConflictWarningBytes))
+	}
 	if len(value) == 0 || !utf8.Valid(value) || bytes.IndexByte(value, 0) >= 0 {
 		return malformedRuntime("invalid conflict warning encoding")
 	}

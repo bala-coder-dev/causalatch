@@ -278,6 +278,9 @@ func TestInvestigationStructuralFailuresNeverReachWarehouse(t *testing.T) {
 		{"malformed-conflict", false, func(tx *bolt.Tx) error {
 			return tx.Bucket(conflictsBucket).Put([]byte(run), []byte{0xff})
 		}},
+		{"oversized-conflict", false, func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(run), bytes.Repeat([]byte{'a'}, maxConflictWarningBytes+1))
+		}},
 		{"bad-late-record", false, func(tx *bolt.Tx) error {
 			_, err := tx.Bucket(recordsBucket).Bucket([]byte(run)).CreateBucket([]byte("zzz"))
 			return err

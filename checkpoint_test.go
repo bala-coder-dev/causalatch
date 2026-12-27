@@ -47,6 +47,9 @@ func TestCheckpointRejectsMalformedConflictMetadata(t *testing.T) {
 			return err
 		}},
 		{"empty marker", func(tx *bolt.Tx) error { return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{}) }},
+		{"oversized marker", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), bytes.Repeat([]byte{'a'}, maxConflictWarningBytes+1))
+		}},
 		{"invalid UTF-8 marker", func(tx *bolt.Tx) error { return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{0xff}) }},
 		{"embedded NUL marker", func(tx *bolt.Tx) error {
 			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte("conflict\x00warning"))
@@ -251,6 +254,9 @@ func TestStrictRuntimeConsumersShareFormatWithoutPromotingUnknown(t *testing.T) 
 		{"missing ticket", func(tx *bolt.Tx) error { return tx.Bucket(ticketsBucket).Delete([]byte(reconcileRun)) }, nil},
 		{"valid conflict warning", func(tx *bolt.Tx) error {
 			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte(historicalConflictWarning))
+		}, nil},
+		{"maximum size conflict warning", func(tx *bolt.Tx) error {
+			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), bytes.Repeat([]byte{'a'}, maxConflictWarningBytes))
 		}, nil},
 		{"malformed conflict warning", func(tx *bolt.Tx) error {
 			return tx.Bucket(conflictsBucket).Put([]byte(reconcileRun), []byte{0xff})

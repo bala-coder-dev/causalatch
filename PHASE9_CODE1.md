@@ -20,6 +20,8 @@ List validation checks the shape of run entries touched by its cursor, without d
 
 The independent review reproduction at `7a68609` used real bbolt runtime and bound spool fixtures. Orphan scalars, orphan nested buckets, empty markers, invalid UTF-8, and noncanonical conflict keys passed `checkpoint-files`, produced both staged database files, and emitted a metadata receipt. The old checkpoint walk visited `tickets` and `records`, leaving conflicts without matching runs invisible and malformed scalar warnings unchecked. The new conflict walk runs before any snapshot is written. The checkpoint Compose test challenges the publication workflow with a separate orphan fixture, compares source checksums, and verifies valid warning bytes and the original `UNKNOWN` outcome after a healthy restore.
 
+Conflict warnings have a separate 4,096-byte limit, checked before scanning the contents. The historical writer introduced in `b09878b` emitted a fixed 71-byte warning, and `903dc0e` removed that write path. The cap preserves the historical bytes and the existing 8 MiB and 20,000-record limits. Oversized warnings are invalid storage in targeted reads and checkpoint validation.
+
 Validation borrows existing bbolt transactions. Runtime writer lifetimes, lifecycle lock order, file identity checks, the 300 ms live lock budget, reconciliation's write preflight and proof recheck, and checkpoint fences and bbolt page checks retain their existing owners. SEC-3 gates requests before evidence access. Fresh evidence is still required for conditional replies. Warehouse/spool identity and recovery have their own validation paths.
 
 ## Reproduction
