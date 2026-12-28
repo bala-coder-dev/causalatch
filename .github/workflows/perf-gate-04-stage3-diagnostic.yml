@@ -1,0 +1,211 @@
+name: PERF-GATE-04 Stage 3 diagnostics
+
+on:
+  push:
+    branches: [experiment/perf-gate-04-stage3-linux]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-gate-04-stage3-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      STAGE1: 6610053b49e86257cb8a3921b8ddeff4580f8f25
+      STAGE2: 8d135b27382e53fa779297c1c99be64ee1a6ce28
+      BASELINE: 5033c6f3066d959596cbc702d62ed6feb90b372e
+      CANDIDATE: e2ed18a7f07036e0ca1832d9b27b0126138d523a
+      GOMAXPROCS: '2'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Initialize diagnostic evidence
+        run: |
+          evidence="$RUNNER_TEMP/stage3-diagnostic"
+          mkdir -m 0700 "$evidence"
+          printf 'EVIDENCE=%s\nTMPDIR=%s\n' "$evidence" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'run_id=%s\nrun_attempt=%s\nworkflow_commit=%s\nrunner=%s\nimage_os=%s\nimage_version=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUNNER_NAME" "$ImageOS" "$ImageVersion" \
+            | tee "$evidence/run.txt"
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+          cache: false
+
+      - name: Verify revision and toolchain identities
+        run: |
+          (
+            set -e
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git rev-parse refs/remotes/origin/experiment/perf-gate-04-inventory)" = "$STAGE1"
+            test "$(git rev-parse refs/remotes/origin/experiment/perf-gate-04-statistics)" = "$STAGE2"
+            test "$(git rev-parse refs/remotes/origin/phase-9/production-readiness)" = "$CANDIDATE"
+            git merge-base --is-ancestor "$STAGE1" "$STAGE2"
+            git merge-base --is-ancestor "$STAGE2" HEAD
+            git cat-file -e "$BASELINE^{commit}"
+            git diff --exit-code "$STAGE2" HEAD -- . ':!.github/workflows/perf-gate-04-stage3-diagnostic.yml'
+            test -z "$(git status --porcelain)"
+            printf 'stage1=%s\nstage2=%s\nbaseline=%s\ncandidate=%s\n' "$STAGE1" "$STAGE2" "$BASELINE" "$CANDIDATE"
+            go version
+            test "$(go version)" = 'go version go1.27.5 linux/amd64'
+            test "$(go env GOOS)/$(go env GOARCH)" = 'linux/amd64'
+            go env GOOS GOARCH GOAMD64 CGO_ENABLED GOTOOLCHAIN GOWORK
+            sha256sum "$(command -v go)"
+            python3 --version
+          ) 2>&1 | tee "$EVIDENCE/inputs.log"
+
+      - name: Inspect storage and background load
+        run: |
+          (
+            set -e
+            cat /etc/os-release
+            . /etc/os-release
+            test "$ID" = ubuntu
+            test "$VERSION_ID" = 24.04
+            test "$RUNNER_ARCH" = X64
+            uname -a
+            lscpu
+            lscpu -e
+            free -b
+            uptime
+            lsblk -o NAME,TYPE,SIZE,ROTA,FSTYPE,MOUNTPOINTS,MODEL
+            for path in "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
+              findmnt --target "$path" --output TARGET,SOURCE,FSTYPE,OPTIONS
+              df -PB1 "$path"
+              df -Pi "$path"
+            done
+            case "$(findmnt --target "$TMPDIR" --noheadings --output FSTYPE)" in
+              ext4|xfs) ;;
+              *) echo "Unexpected scratch filesystem"; exit 1 ;;
+            esac
+            ps -eo pid,ppid,comm,%cpu,%mem --sort=-%cpu
+            containers="$(docker ps --format '{{.Names}} {{.Status}}')"
+            printf 'Running containers: %s\n' "${containers:-none}"
+            test -z "$containers"
+            python3 -B - <<'PY'
+          import json
+          import os
+          import time
+          from pathlib import Path
+
+          gib = 1024 ** 3
+          mem = {
+              key: int(value.split()[0]) * 1024
+              for key, value in (line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+          }
+          cpus = sorted(os.sched_getaffinity(0))
+          disk = os.statvfs(os.environ["TMPDIR"])
+          capacity = dict(cpus=cpus, memory_total=mem["MemTotal"], memory_available=mem["MemAvailable"],
+                          scratch_free_bytes=disk.f_bavail * disk.f_frsize, scratch_free_inodes=disk.f_favail)
+          print(json.dumps(capacity), flush=True)
+          if (len(cpus) < 2 or mem["MemTotal"] < 8 * gib or mem["MemAvailable"] < 6 * gib
+                  or capacity["scratch_free_bytes"] < 8 * gib or disk.f_favail < 100_000):
+              raise SystemExit("Insufficient runner resources before builds")
+
+          def snapshot():
+              cpu = Path("/proc/stat").read_text().splitlines()[0].split()
+              if cpu[0] != "cpu" or len(cpu) < 9:
+                  raise ValueError("Missing required CPU counters")
+              pressure = {}
+              for resource in ("cpu", "io", "memory"):
+                  raw = Path("/proc/pressure", resource).read_text()
+                  pressure[resource] = {line.split()[0]: int(line.rsplit("total=", 1)[1])
+                                        for line in raw.splitlines()}
+                  if set(pressure[resource]) != {"some", "full"}:
+                      raise ValueError(f"Missing pressure counters for {resource}")
+              return time.monotonic_ns(), [int(value) for value in cpu[1:9]], pressure
+
+          samples = []
+          limits = {"cpu_busy_pct": 20, "cpu_steal_pct": 2, "cpu_iowait_pct": 5,
+                    "io_full_pct": 5, "memory_full_pct": 1}
+          before = snapshot()
+          for _ in range(3):
+              time.sleep(5)
+              after = snapshot()
+              ticks = [end - start for start, end in zip(before[1], after[1], strict=True)]
+              if min(ticks) < 0 or sum(ticks) == 0:
+                  raise ValueError("Invalid CPU counter deltas")
+              micros = (after[0] - before[0]) / 1000
+              pressure = {f"{resource}_{kind}_pct": 100 * (value - before[2][resource][kind]) / micros
+                          for resource, counters in after[2].items() for kind, value in counters.items()}
+              if min(pressure.values()) < 0:
+                  raise ValueError("Invalid pressure counter deltas")
+              sample = dict(cpu_busy_pct=100 * (sum(ticks) - sum(ticks[i] for i in (3, 4, 7))) / sum(ticks),
+                            cpu_iowait_pct=100 * ticks[4] / sum(ticks),
+                            cpu_steal_pct=100 * ticks[7] / sum(ticks), **pressure)
+              samples.append(sample)
+              print(json.dumps(sample), flush=True)
+              before = after
+          idle = all(sample[key] <= limit for sample in samples for key, limit in limits.items())
+          result = dict(capacity=capacity, idle=idle, idle_limits_pct=limits, samples=samples)
+          Path(os.environ["EVIDENCE"], "readiness.json").write_text(json.dumps(result, indent=2) + "\n")
+          if not idle:
+              raise SystemExit("Guest exceeded a diagnostic idle limit")
+          PY
+          ) 2>&1 | tee "$EVIDENCE/environment.log"
+
+      - name: Verify fixtures and compile both revisions without running them
+        run: |
+          PYTHONPATH=deploy python3 -B -u - 2>&1 <<'PY' | tee "$EVIDENCE/build-provenance.log"
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          from perf_shadow import INVENTORY_SHA, file_digest, inventory, prepare_builds, revisions, write_json
+
+          out = Path(os.environ["EVIDENCE"])
+          manifest = inventory()
+          expected = {"A": os.environ["BASELINE"], "B": os.environ["CANDIDATE"]}
+          if revisions(manifest) != expected:
+              raise ValueError("Frozen revision mismatch")
+          print("Frozen canonical inventory SHA-256:", INVENTORY_SHA)
+          print("Approved build invocation: go test -trimpath -buildvcs=false -c -o <binary> .")
+          with tempfile.TemporaryDirectory(prefix="stage3-build-only-") as temp:
+              scratch = Path(temp)
+              builds, _, binaries = prepare_builds(manifest, scratch, out, dict(os.environ))
+              for side, binary in binaries.items():
+                  identity = builds["sides"][side]
+                  if file_digest(binary) != identity["binary_sha256"]:
+                      raise ValueError(f"Executable hash mismatch for {side}")
+                  print(f"{side} revision {identity['revision']}, executable SHA-256 {identity['binary_sha256']}")
+                  subprocess.run(["go", "version", "-m", str(binary)], check=True, timeout=30)
+                  subprocess.run(["go", "tool", "buildid", str(binary)], check=True, timeout=30)
+              free = shutil.disk_usage(scratch).free
+              print("Free scratch bytes while both builds exist:", free)
+              if free < 4 * 1024 ** 3:
+                  raise ValueError("Insufficient scratch headroom after both builds")
+              write_json(out / "builds.json", builds)
+          print("Compiled only. Benchmark samples executed: 0.")
+          PY
+
+      - name: Hash and verify diagnostic evidence
+        if: always()
+        working-directory: ${{ runner.temp }}/stage3-diagnostic
+        run: |
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: perf-gate-04-stage3-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stage3-diagnostic/
+          if-no-files-found: error
+          retention-days: 1
