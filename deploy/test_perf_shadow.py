@@ -252,7 +252,10 @@ class ShadowEvidenceTests(unittest.TestCase):
         output = self.root / "rejected"
 
         def sample(spec, folder, binary, tree, env, origin, identity):
-            raw = (self.dirname / "samples/001.log").read_bytes().replace(b"1000 p50-ns", b"0 p50-ns", 1)
+            original = (self.dirname / "samples/001.log").read_bytes()
+            value = b"1000000" if spec["side"] == "B" else b"1000"
+            raw = original.replace(value + b" p50-ns", b"0 p50-ns", 1)
+            self.assertNotEqual(raw, original)
             (folder / shadow.log_name(spec)).write_bytes(raw)
             return spec | {"exit": 0, "start_ns": 1, "end_ns": 2, "log_sha256": shadow.digest(raw), "binary_sha256": identity}
 
