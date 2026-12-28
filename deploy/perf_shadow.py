@@ -77,7 +77,9 @@ def markdown_report(report):
              f"Mode: {report['provenance']['mode']}", ""]
     if report["provenance"]["mode"] == "historical_replay":
         lines.extend(["Historical comparisons only. No controlled shadow classification.", "",
-                      f"Candidate: {report['provenance']['candidate']}", "",
+                      f"Archived candidate: {report['provenance']['candidate']}", "",
+                      f"Stage 1 candidate: {report['compatibility']['stage2_candidate']}", "",
+                      f"Archive SHA-256: {report['provenance']['archive_sha256']}", "",
                       "## Compatibility", "", *[f"- {note}" for note in report["compatibility"]["notes"]],
                       "", "## Campaign comparisons", "",
                       "| Benchmark | Unit | Campaign | Baseline | Candidate | Change % | Ceiling |",
@@ -88,6 +90,16 @@ def markdown_report(report):
                 lines.append(f"| {metric['benchmark']} | {metric['unit']} | {campaign['campaign']} | "
                              f"{fmt(campaign['baseline_median'])} | {fmt(campaign['candidate_median'])} | "
                              f"{fmt(campaign['change_percent'])} | {status} |")
+        lines.extend(["", "## Individual historical observations above the ceiling", "",
+                      "| Benchmark | Unit | Campaign | Pair | Order | A | B | Change % |",
+                      "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |"])
+        for metric in report["metrics"].values():
+            for campaign in metric["campaigns"]:
+                for pair in campaign["pairs"]:
+                    if pair["above_ceiling"]:
+                        lines.append(f"| {metric['benchmark']} | {metric['unit']} | {campaign['campaign']} | "
+                                     f"{pair['pair']} | {pair['order']} | {pair['baseline_exact']} | "
+                                     f"{pair['candidate_exact']} | {fmt(pair['delta_percent'])} |")
     else:
         lines.extend([f"Seed: {report['plan']['seed']}", "",
                       "| Benchmark | Unit | Layer | Ratio | Ratio interval | Paired delta interval | "
@@ -398,6 +410,10 @@ def main():
     evaluate_cmd.add_argument("--input", type=Path, required=True)
     evaluate_cmd.add_argument("--out", type=Path, required=True)
     evaluate_cmd.add_argument("--markdown", type=Path)
+    history_cmd = commands.add_parser("evaluate-history")
+    history_cmd.add_argument("--archive", type=Path, required=True)
+    history_cmd.add_argument("--out", type=Path, required=True)
+    history_cmd.add_argument("--markdown", type=Path)
     args = parser.parse_args()
     try:
         manifest = inventory()
@@ -405,8 +421,11 @@ def main():
             write_json(args.out, make_plan(args.seed, args.window_seconds))
         elif args.command == "collect":
             collect(decode(args.plan.read_text(encoding="utf-8")), args.out.resolve(), manifest)
-        else:
+        elif args.command == "evaluate":
             write_reports(args.out, args.markdown, lambda: evaluate(args.input, manifest))
+        else:
+            from perf_shadow_history import replay
+            write_reports(args.out, args.markdown, lambda: replay(args.archive, manifest))
     except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as err:
         print(f"shadow evaluator: {err}", file=sys.stderr)
         return 1
