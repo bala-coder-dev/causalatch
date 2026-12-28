@@ -244,3 +244,22 @@ class ShadowEvidenceTests(unittest.TestCase):
         self.assertIn("-test.benchtime=400x", created[0][0])
         self.assertIn("-test.benchtime=200x", created[1][0])
         self.assertTrue(all(not Path(path).exists() for _, path in created))
+
+    def test_collection_stops_at_zero_timing_and_keeps_receipt(self):
+        binaries = {side: self.root / side for side in ("A", "B")}
+        for side, binary in binaries.items():
+            binary.write_bytes(f"synthetic-{side}".encode())
+        output = self.root / "rejected"
+
+        def sample(spec, folder, binary, tree, env, origin, identity):
+            raw = (self.dirname / "samples/001.log").read_bytes().replace(b"1000 p50-ns", b"0 p50-ns", 1)
+            (folder / shadow.log_name(spec)).write_bytes(raw)
+            return spec | {"exit": 0, "start_ns": 1, "end_ns": 2, "log_sha256": shadow.digest(raw), "binary_sha256": identity}
+
+        with patch.object(shadow, "prepare_builds", return_value=(self.builds, dict.fromkeys(binaries, self.root), binaries)), \
+             patch.object(shadow, "run_sample", side_effect=sample) as run:
+            with self.assertRaisesRegex(ValueError, "timing must be positive"):
+                shadow.collect(self.plan, output, self.manifest)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn(b"0 p50-ns", (output / "samples/001.log").read_bytes())
+        self.assertEqual(len((output / "samples.jsonl").read_text().splitlines()), 1)

@@ -197,6 +197,15 @@ def log_name(spec):
     return f"{spec['index']:03d}.log"
 
 
+def checked_log(path, group, cases, expected_hash):
+    if path.stat().st_size > 2**20:
+        raise ValueError(f"oversized benchmark log: {path.name}")
+    raw = path.read_bytes()
+    if digest(raw) != expected_hash:
+        raise ValueError(f"sample log or executable identity mismatch: {path.name}")
+    return parse_log(raw.decode(), cases, GROUPS[group][0])
+
+
 def run_sample(spec, folder, binary, tree, env, origin, identity):
     iterations, options = GROUPS[spec["group"]]
     path = folder / log_name(spec)
@@ -216,6 +225,7 @@ def run_sample(spec, folder, binary, tree, env, origin, identity):
 
 def collect(plan, out, manifest):
     schedule = list(sample_schedule(plan))
+    groups = expected_groups(manifest)
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "plan.json", plan)
     folder = out / "samples"
@@ -247,6 +257,8 @@ def collect(plan, out, manifest):
                 receipts.flush()
                 if row["exit"] != 0:
                     raise ValueError(f"benchmark process exited {row['exit']}; see {folder / log_name(spec)}")
+                group = spec["group"]
+                checked_log(folder / log_name(spec), group, groups[group], row["log_sha256"])
 
 
 def read_evidence(directory, plan, builds, manifest):
@@ -273,12 +285,9 @@ def read_evidence(directory, plan, builds, manifest):
             previous_end = end
             side, group = spec["side"], spec["group"]
             path = folder / log_name(spec)
-            if path.stat().st_size > 2**20:
-                raise ValueError(f"oversized benchmark log: {path.name}")
-            raw = path.read_bytes()
-            if digest(raw) != row["log_sha256"] or row["binary_sha256"] != builds["sides"][side]["binary_sha256"]:
+            if row["binary_sha256"] != builds["sides"][side]["binary_sha256"]:
                 raise ValueError(f"sample log or executable identity mismatch: {spec['index']}")
-            values = parse_log(raw.decode(), groups[group], GROUPS[group][0])
+            values = checked_log(path, group, groups[group], row["log_sha256"])
             if spec["phase"] == "measured":
                 measured[(window, spec["pair"], side)].update(values)
     return measured
