@@ -1,0 +1,623 @@
+{
+  "policy_version": "code1-v2-three-campaigns",
+  "inventory_version": 1,
+  "revisions": {
+    "baseline": "5033c6f3066d959596cbc702d62ed6feb90b372e",
+    "candidate": "e2ed18a7f07036e0ca1832d9b27b0126138d523a"
+  },
+  "approved_timer_source": "7bd5ecc2550b6292fa159fe5b8dbb7ba4e850fd8",
+  "execution": {
+    "toolchain": "go1.27.5",
+    "release_target": "linux/amd64",
+    "gomaxprocs": 2,
+    "fixture_identity_encoding": "Git LF bytes; SHA-256",
+    "comparison_inputs": "Exact revisions with the same shared overlay; native inputs verified byte-identical."
+  },
+  "thresholds": {
+    "max_candidate_ratio": {
+      "numerator": 11,
+      "denominator": 10,
+      "inclusive": true
+    },
+    "zero_baseline_candidate_required": 0,
+    "legacy_campaigns": 3,
+    "pairs_per_campaign": 5,
+    "required_passing_campaigns_per_metric": 2,
+    "candidate_contention_availability_minimum_percent": 99,
+    "candidate_contention_read_p95_strictly_below_ms": 75
+  },
+  "fixtures": {
+    "code1_benchmark_test.go": {
+      "source": "shared_overlay",
+      "sha256": "59c8b0dd8ff0ffe1c38a0e7801d1fd26762f124bcf787d94729bddfe99b39492"
+    },
+    "phase5_benchmark_test.go": {
+      "source": "shared_overlay",
+      "sha256": "6209f2ab2f0ed446c4ca8e033233ca13118123b1b0f19188c6abc267c34ad2d1"
+    },
+    "reconciliation_benchmark_test.go": {
+      "source": "shared_overlay",
+      "sha256": "5ca42250b17e1c7909bb096f3cdbb048506fd4db4c245021de36345a78b72d71"
+    },
+    "benchmark_inventory_test.go": {
+      "source": "shared_overlay",
+      "sha256": "2851f288a4f5aa018dfb7df66e0e1c817305184409c36a2af927aea105244a41"
+    },
+    "incident_test.go": {
+      "source": "native_identical",
+      "sha256": "7962b498b0b09b7bbce4ec25459f7d46c9f0c61874a4e03a32b0134ed9a03375"
+    },
+    "reconciliation_test.go": {
+      "source": "native_identical",
+      "sha256": "901a63ee57cb781b595b768f6a49f5686d5e2ac74da91bf6c9501ea672b6f898"
+    },
+    "go.mod": {
+      "source": "native_identical",
+      "sha256": "a02faa4454e2564f01d2761778a526fee349c042e2107932efd7b78cda728887"
+    },
+    "go.sum": {
+      "source": "native_identical",
+      "sha256": "e2a507796f9fad04ad1ae609c18eee79c557eda8d3ffebfb3a3a3b64bd009872"
+    }
+  },
+  "cases": [
+    {
+      "benchmark": "BenchmarkCode1/10/list",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 10,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 400,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation list request with status 200; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/10/list|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/list|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/list|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/list|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/list|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/list|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/10/detail",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 10,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 400,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation detail request with status 200; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/10/detail|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/detail|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/detail|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/detail|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/detail|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/detail|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/10/conditional",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 10,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 400,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation conditional request with status 304; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/10/conditional|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/conditional|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/conditional|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/conditional|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/conditional|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/conditional|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/10/checkpoint-validation",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 10,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 400,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag. Open checkpoint DB before ResetTimer.",
+      "timing_boundary": "Read transaction, runtime validation and checkpoint serialization to discard; historical deferred database close occurs before Go stops timing.",
+      "teardown_and_reset": "Deferred checkpoint DB close inside the timer; temporary directory removal outside it.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/10/checkpoint-validation|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/10/checkpoint-validation|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/10/checkpoint-validation|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/20000/list",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20000,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 200,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation list request with status 200; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/20000/list|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/list|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/list|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/list|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/list|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/list|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/20000/detail",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20000,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 200,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation detail request with status 200; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/20000/detail|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/detail|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/detail|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/detail|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/detail|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/detail|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/20000/conditional",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20000,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 200,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag.",
+      "timing_boundary": "In-process investigation conditional request with status 304; ns/op includes loop assertions, percentiles time the HTTP call only.",
+      "teardown_and_reset": "StopTimer before percentile sort and report; temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/20000/conditional|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/conditional|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/conditional|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/conditional|p50-ns",
+          "unit": "p50-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/conditional|p95-ns",
+          "unit": "p95-ns",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/conditional|p99-ns",
+          "unit": "p99-ns",
+          "owner": "B"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkCode1/20000/checkpoint-validation",
+      "fixture": "code1_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20000,
+        "record_kind": "operation.started",
+        "telemetry": "disabled"
+      },
+      "operations_per_sample": 200,
+      "setup": "Create and close seeded bbolt store; warm detail handler and retain its ETag. Open checkpoint DB before ResetTimer.",
+      "timing_boundary": "Read transaction, runtime validation and checkpoint serialization to discard; historical deferred database close occurs before Go stops timing.",
+      "teardown_and_reset": "Deferred checkpoint DB close inside the timer; temporary directory removal outside it.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkCode1/20000/checkpoint-validation|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkCode1/20000/checkpoint-validation|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkCode1/20000/checkpoint-validation|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkIncidentRuntimeAndStore/durable_synthetic_run",
+      "fixture": "phase5_benchmark_test.go",
+      "dataset": {
+        "incidents_per_operation": 1,
+        "records_per_incident": 20,
+        "committed_transactions_per_incident": 11,
+        "ticket_version": 2,
+        "distinct_run_ids_per_sample": 200
+      },
+      "operations_per_sample": 200,
+      "setup": "Open one fresh bbolt store before ResetTimer; grow it across distinct incident IDs under the same synthetic clock.",
+      "timing_boundary": "One synthetic incident using the existing DB handle, including every synchronous write and terminal record; StopTimer before explicit checked close.",
+      "teardown_and_reset": "Explicit database close after StopTimer; report errors; fallback cleanup and temporary directory removal.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/durable_synthetic_run|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/durable_synthetic_run|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/durable_synthetic_run|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkIncidentRuntimeAndStore/bbolt_read_open_and_copy",
+      "fixture": "phase5_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20,
+        "ticket_version": 2
+      },
+      "operations_per_sample": 200,
+      "setup": "Seed a completed incident and close the writer before ResetTimer.",
+      "timing_boundary": "Open, read and copy one seeded incident through incidentReader, including its per-read handle close.",
+      "teardown_and_reset": "Temporary directory cleanup outside the timer.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/bbolt_read_open_and_copy|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/bbolt_read_open_and_copy|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkIncidentRuntimeAndStore/bbolt_read_open_and_copy|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkReconciliation/first-verification",
+      "fixture": "reconciliation_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 18,
+        "ticket_version": 2,
+        "verification_present": false,
+        "terminal": null,
+        "outcome": "VERIFIED",
+        "committed_transactions": 1,
+        "reset_transactions": 1,
+        "synchronous": true
+      },
+      "operations_per_sample": 200,
+      "setup": "Seed the incident using reconciliationFixture, then establish the case terminal and verification state before B.Loop.",
+      "timing_boundary": "Full reconcileMutation call and result check. A successful verification includes its synchronous commit; no write commits for ALREADY_VERIFIED or UNKNOWN.",
+      "teardown_and_reset": "Where applicable, StopTimer before the separate synced transaction deleting only the canonical verification key, then StartTimer; close and temporary cleanup outside B.Loop.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkReconciliation/first-verification|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkReconciliation/first-verification|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkReconciliation/first-verification|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkReconciliation/already-verified",
+      "fixture": "reconciliation_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 20,
+        "ticket_version": 2,
+        "verification_present": true,
+        "terminal": "incident.completed",
+        "outcome": "ALREADY_VERIFIED",
+        "committed_transactions": 0,
+        "reset_transactions": 0,
+        "synchronous": true
+      },
+      "operations_per_sample": 200,
+      "setup": "Seed the incident using reconciliationFixture, then establish the case terminal and verification state before B.Loop.",
+      "timing_boundary": "Full reconcileMutation call and result check. A successful verification includes its synchronous commit; no write commits for ALREADY_VERIFIED or UNKNOWN.",
+      "teardown_and_reset": "Where applicable, StopTimer before the separate synced transaction deleting only the canonical verification key, then StartTimer; close and temporary cleanup outside B.Loop.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkReconciliation/already-verified|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkReconciliation/already-verified|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkReconciliation/already-verified|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkReconciliation/unknown",
+      "fixture": "reconciliation_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 19,
+        "ticket_version": 2,
+        "verification_present": false,
+        "terminal": "incident.denied",
+        "outcome": "UNKNOWN",
+        "committed_transactions": 0,
+        "reset_transactions": 0,
+        "synchronous": true
+      },
+      "operations_per_sample": 200,
+      "setup": "Seed the incident using reconciliationFixture, then establish the case terminal and verification state before B.Loop.",
+      "timing_boundary": "Full reconcileMutation call and result check. A successful verification includes its synchronous commit; no write commits for ALREADY_VERIFIED or UNKNOWN.",
+      "teardown_and_reset": "Where applicable, StopTimer before the separate synced transaction deleting only the canonical verification key, then StartTimer; close and temporary cleanup outside B.Loop.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkReconciliation/unknown|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkReconciliation/unknown|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkReconciliation/unknown|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    },
+    {
+      "benchmark": "BenchmarkReconciliation/near-record-limit",
+      "fixture": "reconciliation_benchmark_test.go",
+      "dataset": {
+        "incidents": 1,
+        "records": 19999,
+        "ticket_version": 2,
+        "verification_present": false,
+        "terminal": null,
+        "outcome": "VERIFIED",
+        "committed_transactions": 1,
+        "reset_transactions": 1,
+        "synchronous": true
+      },
+      "operations_per_sample": 200,
+      "setup": "Seed the incident using reconciliationFixture, then establish the case terminal and verification state before B.Loop. Fill to 19,999 records before B.Loop.",
+      "timing_boundary": "Full reconcileMutation call and result check. A successful verification includes its synchronous commit; no write commits for ALREADY_VERIFIED or UNKNOWN.",
+      "teardown_and_reset": "Where applicable, StopTimer before the separate synced transaction deleting only the canonical verification key, then StartTimer; close and temporary cleanup outside B.Loop.",
+      "allocation_measurement": "Go ReportAllocs and -test.benchmem on the same timed workload as ns/op.",
+      "metrics": [
+        {
+          "id": "BenchmarkReconciliation/near-record-limit|ns/op",
+          "unit": "ns/op",
+          "owner": "B"
+        },
+        {
+          "id": "BenchmarkReconciliation/near-record-limit|B/op",
+          "unit": "B/op",
+          "owner": "A"
+        },
+        {
+          "id": "BenchmarkReconciliation/near-record-limit|allocs/op",
+          "unit": "allocs/op",
+          "owner": "A"
+        }
+      ]
+    }
+  ]
+}
