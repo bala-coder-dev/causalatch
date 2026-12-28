@@ -14,7 +14,7 @@ import tempfile
 import time
 import zipfile
 
-from perf_shadow_stats import BOOTSTRAP_DRAWS, CEILING, analyze_metric, bootstrap_windows
+from perf_shadow_stats import BOOTSTRAP_DRAWS, CEILING, METHOD_VERSION, analyze_metric, bootstrap_windows
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +63,67 @@ def canonical(value):
 def write_json(path, value):
     with path.open("x", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n")
+
+
+def markdown_report(report):
+    def fmt(value):
+        return "undefined" if value is None else f"{value:.8g}"
+
+    def bounds(values):
+        return ", ".join(map(fmt, values)) if values is not None else "undefined"
+
+    lines = ["# PERF-GATE-04 shadow report", "", "Production qualification: false", "",
+             f"Method: {report['method_version']}", "",
+             f"Mode: {report['provenance']['mode']}", ""]
+    if report["provenance"]["mode"] == "historical_replay":
+        lines.extend(["Historical comparisons only. No controlled shadow classification.", "",
+                      f"Candidate: {report['provenance']['candidate']}", "",
+                      "## Compatibility", "", *[f"- {note}" for note in report["compatibility"]["notes"]],
+                      "", "## Campaign comparisons", "",
+                      "| Benchmark | Unit | Campaign | Baseline | Candidate | Change % | Ceiling |",
+                      "| --- | --- | ---: | ---: | ---: | ---: | --- |"])
+        for metric in report["metrics"].values():
+            for campaign in metric["campaigns"]:
+                status = "above" if campaign["point_above_ceiling"] else "within"
+                lines.append(f"| {metric['benchmark']} | {metric['unit']} | {campaign['campaign']} | "
+                             f"{fmt(campaign['baseline_median'])} | {fmt(campaign['candidate_median'])} | "
+                             f"{fmt(campaign['change_percent'])} | {status} |")
+    else:
+        lines.extend([f"Seed: {report['plan']['seed']}", "",
+                      "| Benchmark | Unit | Layer | Ratio | Ratio interval | Paired delta interval | "
+                      "Ceiling contrast interval | Point above | Mixed blocks | Outliers | Classification |",
+                      "| --- | --- | --- | ---: | --- | --- | --- | --- | --- | ---: | --- |"])
+        above = []
+        for identity, metric in report["metrics"].items():
+            name = identity.rsplit("|", 1)[0]
+            lines.append(f"| {name} | {metric['unit']} | {metric['owner']} | "
+                         f"{fmt(metric['ratio_of_medians'])} | {bounds(metric['ratio_interval'])} | "
+                         f"{bounds(metric['paired_delta_interval'])} | {bounds(metric['contrast_interval'])} | "
+                         f"{metric['point_above_ceiling']} | {metric['consistency']['mixed_block_point_decisions']} | "
+                         f"{metric['outlier_count']} | {metric['shadow_status']} |")
+            above.extend((name, metric["unit"], pair) for pair in metric["pairs"] if pair["above_ceiling"])
+        lines.extend(["", "## Individual observations above the ceiling", ""])
+        if above:
+            lines.extend(["| Benchmark | Unit | Window | Order | A | B | Change % | Outlier |",
+                          "| --- | --- | ---: | --- | ---: | ---: | ---: | --- |"])
+            for name, unit, pair in above:
+                lines.append(f"| {name} | {unit} | {pair['window']} | {pair['order']} | "
+                             f"{pair['A_exact']} | {pair['B_exact']} | {fmt(pair['delta_percent'])} | {pair['outlier']} |")
+        else:
+            lines.append("None.")
+    return "\n".join(lines) + "\n"
+
+
+def write_reports(path, markdown, build_report):
+    if markdown is not None and path.resolve() == markdown.resolve():
+        raise ValueError("JSON and Markdown require distinct output paths")
+    for output in (path, markdown):
+        if output is not None and (output.exists() or output.is_symlink()):
+            raise FileExistsError(f"report output already exists: {output}")
+    write_json(path, build_report())
+    if markdown is not None:
+        with markdown.open("x", encoding="utf-8", newline="\n") as file:
+            file.write(markdown_report(decode(path.read_text(encoding="utf-8"))))
 
 
 def inventory():
@@ -294,9 +355,12 @@ def read_evidence(directory, plan, builds, manifest):
 
 
 def evaluate(directory, manifest):
+    inputs = {name: file_digest(directory / name) for name in ("plan.json", "builds.json", "samples.jsonl")}
     plan = decode((directory / "plan.json").read_text(encoding="utf-8"))
     builds = decode((directory / "builds.json").read_text(encoding="utf-8"))
     measured = read_evidence(directory, plan, builds, manifest)
+    if any(file_digest(directory / name) != expected for name, expected in inputs.items()):
+        raise ValueError("evidence metadata changed during evaluation")
     draws = bootstrap_windows(plan["seed"], WINDOWS, BOOTSTRAP_DRAWS)
     results = {}
     for case in manifest["cases"]:
@@ -311,6 +375,9 @@ def evaluate(directory, manifest):
             results[name] = analyze_metric(pairs, draws) | {"owner": metric["owner"], "unit": metric["unit"],
                                                            "operations_per_sample": case["operations_per_sample"]}
     return {"policy": POLICY, "production_qualification": False, "plan": plan, "builds": builds,
+            "method_version": METHOD_VERSION, "inventory_sha256": INVENTORY_SHA,
+            "provenance": {"mode": "controlled_format", "metadata_sha256": inputs,
+                           "raw_log_identity": "SHA-256 per log in the verified samples.jsonl receipt"},
             "metric_count": len(results), "measured_pairs": WINDOWS * 2, "excluded_warmup_pairs": WINDOWS,
             "ceiling": {"numerator": CEILING.numerator, "denominator": CEILING.denominator, "inclusive": True},
             "interval_method": "nominal 95% percentile bootstrap resampling whole windows",
@@ -330,6 +397,7 @@ def main():
     evaluate_cmd = commands.add_parser("evaluate")
     evaluate_cmd.add_argument("--input", type=Path, required=True)
     evaluate_cmd.add_argument("--out", type=Path, required=True)
+    evaluate_cmd.add_argument("--markdown", type=Path)
     args = parser.parse_args()
     try:
         manifest = inventory()
@@ -338,7 +406,7 @@ def main():
         elif args.command == "collect":
             collect(decode(args.plan.read_text(encoding="utf-8")), args.out.resolve(), manifest)
         else:
-            write_json(args.out, evaluate(args.input, manifest))
+            write_reports(args.out, args.markdown, lambda: evaluate(args.input, manifest))
     except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as err:
         print(f"shadow evaluator: {err}", file=sys.stderr)
         return 1

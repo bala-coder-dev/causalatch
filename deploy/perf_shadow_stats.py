@@ -8,6 +8,7 @@ from statistics import median
 
 BOOTSTRAP_DRAWS = 10_000
 CEILING = Fraction(11, 10)
+METHOD_VERSION = "window-percentile-bootstrap-v2"
 
 
 def bootstrap_windows(seed, window_count, draws=BOOTSTRAP_DRAWS):
@@ -52,7 +53,9 @@ def analyze_metric(pairs, draws):
     midpoint, mad = median_mad(differences)
     # MAD=0 flags any deviation from the common center; flags never filter data.
     points = [dict(window=p["window"], order=p["order"], A=float(p["A"]), B=float(p["B"]),
+                   A_exact=str(p["A"]), B_exact=str(p["B"]),
                    delta=float(delta), delta_percent=float(change) if change is not None else None,
+                   above_ceiling=p["B"] > CEILING * p["A"],
                    outlier=abs(delta - midpoint) > 3 * mad)
               for p, delta, change in zip(pairs, differences, pct)]
 
@@ -71,12 +74,14 @@ def analyze_metric(pairs, draws):
     scale = lcm(*(value.denominator for value in before + after))
     a = [int(value * scale) for value in before]
     b = [int(value * scale) for value in after]
-    contrasts, ratios = [], []
+    changes = [candidate - baseline for baseline, candidate in zip(a, b)]
+    contrasts, ratios, paired_deltas = [], [], []
     for windows in draws:
         selected = [i for window in windows for i in (2 * window, 2 * window + 1)]
         baseline = median_sum(a[i] for i in selected)
         candidate = median_sum(b[i] for i in selected)
         contrasts.append(CEILING.denominator * candidate - CEILING.numerator * baseline)
+        paired_deltas.append(median_sum(changes[i] for i in selected))
         if baseline:
             ratios.append(candidate / baseline)
     lower, upper = interval(contrasts)
@@ -84,6 +89,16 @@ def analyze_metric(pairs, draws):
     baseline_median, candidate_median = median(before), median(after)
     ratio = None if baseline_median == 0 else float(candidate_median / baseline_median)
     defined_pct = [change for change in pct if change is not None]
+    blocks = []
+    for first in (1, 9, 17):
+        indexes = [i for i, pair in enumerate(pairs) if first <= pair["window"] < first + 8]
+        a_median = median(before[i] for i in indexes)
+        b_median = median(after[i] for i in indexes)
+        contrast = b_median - CEILING * a_median
+        blocks.append({"first_window": first, "last_window": first + 7, "pairs": len(indexes),
+                       "delta": summary([differences[i] for i in indexes]),
+                       "ratio_of_medians": float(b_median / a_median) if a_median else None,
+                       "contrast": float(contrast), "point_above_ceiling": contrast > 0})
     return {
         "baseline": summary(before), "candidate": summary(after), "paired_delta": summary(differences),
         "paired_delta_percent": summary(defined_pct) if defined_pct else None,
@@ -91,5 +106,11 @@ def analyze_metric(pairs, draws):
         "contrast": float(candidate_median - CEILING * baseline_median),
         "contrast_interval": [bound / (2 * CEILING.denominator * scale) for bound in (lower, upper)],
         "ratio_interval": interval(ratios) if len(ratios) == len(draws) else None,
+        "paired_delta_interval": [bound / (2 * scale) for bound in interval(paired_deltas)],
+        "point_above_ceiling": candidate_median > CEILING * baseline_median,
+        "above_ceiling_pair_count": sum(p["above_ceiling"] for p in points),
+        "outlier_count": sum(p["outlier"] for p in points),
+        "consistency": {"blocks": blocks, "mixed_block_point_decisions": len({
+            block["point_above_ceiling"] for block in blocks}) > 1},
         "order_effect": order_effect, "pairs": points, "shadow_status": status,
     }

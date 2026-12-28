@@ -61,6 +61,7 @@ class StatisticalTests(unittest.TestCase):
                 result = analyze_metric(constant_pairs(value), draws)
                 self.assertEqual(result["shadow_status"], status)
                 self.assertEqual(result["contrast_interval"], [contrast, contrast])
+                self.assertEqual(result["paired_delta_interval"], [float(value - 100)] * 2)
 
     def test_zero_baseline_uses_exact_contrast(self):
         draws = bootstrap_windows(17, 24, 128)
@@ -98,6 +99,29 @@ class StatisticalTests(unittest.TestCase):
         self.assertLess(result["contrast_interval"][0], 0)
         self.assertGreater(result["contrast_interval"][1], 0)
 
+    def test_asymmetric_tail_retained_without_moving_paired_median(self):
+        pairs = constant_pairs(105)
+        pairs[-2]["B"], pairs[-1]["B"] = Fraction(92), Fraction(1200)
+        result = analyze_metric(pairs, bootstrap_windows(5, 24, 512))
+        self.assertEqual(result["shadow_status"], "within_ceiling")
+        self.assertEqual(result["paired_delta_interval"], [5, 5])
+        self.assertEqual(result["paired_delta"], {"median": 5, "mad": 0, "min": -8, "max": 1100})
+        self.assertEqual(result["outlier_count"], 2)
+        self.assertEqual(result["above_ceiling_pair_count"], 1)
+        self.assertEqual(result["pairs"][-1]["B_exact"], "1200")
+
+    def test_high_variance_and_disagreeing_blocks_keep_inconclusive_point(self):
+        pairs = constant_pairs(100)
+        for pair in pairs:
+            pair["B"] = Fraction((105, 115, 120)[(pair["window"] - 1) // 8])
+        result = analyze_metric(pairs, bootstrap_windows(17, 24, 2048))
+        self.assertEqual(result["shadow_status"], "inconclusive")
+        self.assertTrue(result["point_above_ceiling"])
+        self.assertTrue(result["consistency"]["mixed_block_point_decisions"])
+        self.assertEqual([b["point_above_ceiling"] for b in result["consistency"]["blocks"]],
+                         [False, True, True])
+        self.assertEqual(result["above_ceiling_pair_count"], 32)
+
 
 class ShadowEvidenceTests(unittest.TestCase):
     def setUp(self):
@@ -119,17 +143,23 @@ class ShadowEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "predeclared"):
             list(shadow.sample_schedule(self.plan))
 
-    def test_all_metrics_warmup_exclusion_and_json_determinism(self):
-        def cli(path):
-            with patch.object(sys, "argv", ["perf_shadow.py", "evaluate", "--input", str(self.dirname), "--out", str(path)]), \
+    def test_all_metrics_warmup_exclusion_and_report_determinism(self):
+        def cli(path, markdown):
+            with patch.object(sys, "argv", ["perf_shadow.py", "evaluate", "--input", str(self.dirname),
+                                            "--out", str(path), "--markdown", str(markdown)]), \
                  patch.object(shadow, "BOOTSTRAP_DRAWS", 128):
                 self.assertEqual(shadow.main(), 0)
 
         first, second = self.root / "first.json", self.root / "second.json"
-        cli(first)
-        cli(second)
+        first_md, second_md = self.root / "first.md", self.root / "second.md"
+        cli(first, first_md)
+        cli(second, second_md)
         self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual(first_md.read_bytes(), second_md.read_bytes())
         report = json.loads(first.read_text())
+        self.assertEqual(first_md.read_text(), shadow.markdown_report(report))
+        self.assertEqual(report["provenance"]["metadata_sha256"]["samples.jsonl"],
+                         shadow.file_digest(self.dirname / "samples.jsonl"))
         self.assertFalse(report["production_qualification"])
         self.assertEqual((report["metric_count"], report["measured_pairs"], report["excluded_warmup_pairs"]), (60, 48, 24))
         self.assertEqual(sum(m["owner"] == "A" for m in report["metrics"].values()), 28)
@@ -137,6 +167,14 @@ class ShadowEvidenceTests(unittest.TestCase):
             self.assertEqual(metric["ratio_of_medians"], 1)
             self.assertEqual(metric["shadow_status"], "within_ceiling")
             self.assertEqual(len(metric["pairs"]), 48)
+
+    def test_report_never_overwrites_existing_markdown(self):
+        first, markdown = self.root / "report.json", self.root / "report.md"
+        markdown.write_text("retained")
+        with self.assertRaises(FileExistsError):
+            shadow.write_reports(first, markdown, lambda: self.fail("report should not run"))
+        self.assertFalse(first.exists())
+        self.assertEqual(markdown.read_text(), "retained")
 
     def test_complete_synthetic_regression(self):
         other = self.root / "regression"
