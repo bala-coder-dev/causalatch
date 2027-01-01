@@ -1,0 +1,128 @@
+name: PERF-GATE-04 Stage 3 token review
+
+on:
+  push:
+    branches: [experiment/perf-gate-04-stage3-token-review]
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Record Linux runner version
+        run: |
+          cat /etc/os-release
+          uname -r
+      - uses: ./.github/actions/stage3-regressions
+        with:
+          artifact-token: ${{ github.token }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: token-review-linux
+          path: stage3-regressions.log
+          retention-days: 1
+          if-no-files-found: error
+
+  github-ref-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Race two create-only claims against a disposable non-launch ref
+        env:
+          PYTHONPATH: deploy
+          LAUNCH_LEDGER_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import threading
+          from concurrent.futures import ThreadPoolExecutor
+
+          from perf_gate_04_launch_ledger import GitHubLedger, LedgerHTTPError, check_ref
+
+          token = os.environ["LAUNCH_LEDGER_TOKEN"]
+          api = GitHubLedger(token)
+          parent = os.environ["GITHUB_SHA"]
+          tree = api.commit(parent)["tree"]["sha"]
+          ref = "refs/heads/perf-gate-04-stage3-review-probe/" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          try:
+              api.read_ref(ref)
+          except LedgerHTTPError as error:
+              if error.status != 404:
+                  raise
+          else:
+              raise RuntimeError("Probe ref is already present")
+
+          markers = [api.create_commit(parent, tree, f"Synthetic ledger probe {ref}, contender {i}")
+                     for i in (1, 2)]
+          barrier = threading.Barrier(2)
+
+          def claim(sha):
+              barrier.wait(timeout=10)
+              try:
+                  GitHubLedger(token).create_ref(ref, sha)
+              except LedgerHTTPError as error:
+                  return error.status, sha
+              return 201, sha
+
+          try:
+              with ThreadPoolExecutor(max_workers=2) as pool:
+                  results = list(pool.map(claim, markers))
+              print("Concurrent create statuses:", [status for status, _ in results], flush=True)
+              winners = [sha for status, sha in results if status == 201]
+              conflicts = [status for status, _ in results if status in (409, 422)]
+              if len(winners) != 1 or len(conflicts) != 1:
+                  raise RuntimeError("Expected one durable write and one conflict")
+              check_ref(api.read_ref(ref), ref, winners[0])
+              print("Winning audit commit:", winners[0], flush=True)
+          finally:
+              try:
+                  record = api.read_ref(ref)
+              except LedgerHTTPError as error:
+                  if error.status != 404:
+                      raise
+              else:
+                  sha = record["object"]["sha"]
+                  if sha not in markers:
+                      raise RuntimeError("Ref points outside the probe; leaving it untouched")
+                  check_ref(record, ref, sha)
+                  api.request("DELETE", "/git/" + ref, 204)
+                  try:
+                      api.read_ref(ref)
+                  except LedgerHTTPError as error:
+                      if error.status != 404:
+                          raise
+                  else:
+                      raise RuntimeError("Probe ref still exists")
+                  print("Disposable probe ref removed and absence verified")
+          PY
+
+  scheduler-probe:
+    strategy:
+      matrix:
+        contender: [one, two]
+    concurrency:
+      group: perf-gate-04-stage3-review-${{ github.run_id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Observe serialized execution
+        run: |
+          date -u +%FT%TZ
+          sleep 12
+          date -u +%FT%TZ
