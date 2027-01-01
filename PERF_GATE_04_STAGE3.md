@@ -19,10 +19,18 @@ The ledger token is removed from the environment before subprocesses start.
 
 A duplicate, denied write, missing receipt or ambiguous response blocks the
 campaign. Once the ref is created, a failed or cancelled run still consumes
-that launch identity. Do not delete or rewrite ledger refs. They are durable
-repository state, and administrators with ref-deletion privileges are trusted
-to preserve them. Workflow concurrency serializes runs; the create-only
+that launch identity. Active repository ruleset `31028714` blocks deletion,
+updates and non-fast-forward pushes under the consumed-ref namespace. It
+allows creation and has no bypass actors. Admission and campaign read-back
+require all three effective rules from that ruleset. An unavailable, empty or
+incomplete rules response blocks the run. Administrators who can edit rulesets
+must preserve this policy. Workflow concurrency serializes runs. The create-only
 repository ref enforces exclusion even if two admission attempts contend.
+
+PRs targeting the Stage 3 implementation branch run all three regression suites
+on GitHub's PR merge commit on Ubuntu 24.04 and Windows. Historical replay uses
+the preserved checksum-verified artifact. The campaign remains tag-only and
+runs the ledger regression suite during preflight.
 
 ## Frozen inputs
 

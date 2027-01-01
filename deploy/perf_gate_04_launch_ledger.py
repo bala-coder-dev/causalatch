@@ -7,12 +7,15 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPOSITORY = "bala-coder-dev/causalatch"
 PREFIX = "perf-gate-04-stage3-launch-"
 LEDGER = "refs/heads/perf-gate-04-stage3-consumed/"
 IMPLEMENTATION = "refs/heads/experiment/perf-gate-04-stage3-campaign-impl"
+RULESET_ID = 31028714
+PROTECTION_RULES = {"deletion", "update", "non_fast_forward"}
 MESSAGE = "PERF-GATE-04 Stage 3 launch consumed\n\n"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 RUN = re.compile(r"[1-9][0-9]*\Z")
@@ -97,6 +100,13 @@ class GitHubLedger:
         result = self.request("POST", "/git/refs", 201, {"ref": ref, "sha": sha})
         check_ref(result, ref, sha)
 
+    def require_protection(self, ref):
+        branch = quote(ref.removeprefix("refs/heads/"), safe="")
+        rules = self.request("GET", f"/rules/branches/{branch}", 200)
+        effective = {rule["type"] for rule in rules if rule.get("ruleset_id") == RULESET_ID}
+        if not PROTECTION_RULES <= effective:
+            raise ValueError("required consumed-ref protection is not active")
+
 
 def check_ref(record, ref, sha):
     if record["ref"] != ref or record["object"]["type"] != "commit" or record["object"]["sha"] != sha:
@@ -104,6 +114,7 @@ def check_ref(record, ref, sha):
 
 
 def consume(api, launch):
+    api.require_protection(launch.ref)
     tree = api.commit(launch.commit)["tree"]["sha"]
     marker = api.create_commit(launch.commit, tree, MESSAGE + json.dumps(launch.evidence(), sort_keys=True))
     # POST is create-only. Conflict, a lost response or any verification error
@@ -115,6 +126,7 @@ def consume(api, launch):
 def verify(api, launch, marker):
     if not SHA.fullmatch(marker):
         raise ValueError("missing or invalid consumption receipt")
+    api.require_protection(launch.ref)
     check_ref(api.read_ref(launch.ref), launch.ref, marker)
     record = api.commit(marker)
     if ([parent["sha"] for parent in record["parents"]] != [launch.commit]

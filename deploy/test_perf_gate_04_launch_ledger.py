@@ -15,6 +15,11 @@ class FakeLedger:
         self.commits = {source: {"tree": {"sha": "b"*40}}}
         self.refs = {}
         self.barrier = None
+        self.protected = True
+
+    def require_protection(self, ref):
+        if not self.protected:
+            raise ValueError("required consumed-ref protection is not active")
 
     def commit(self, sha):
         return self.commits[sha]
@@ -103,6 +108,32 @@ class LaunchLedgerTests(unittest.TestCase):
             ledger.verify(self.api, self.launch, "c"*40)
         with self.assertRaisesRegex(ValueError, "missing or invalid"):
             ledger.verify(self.api, self.launch, "")
+
+    def test_unprotected_ref_neither_consumes_nor_verifies(self):
+        self.api.protected = False
+        with self.assertRaisesRegex(ValueError, "protection is not active"):
+            ledger.consume(self.api, self.launch)
+        self.assertFalse(self.api.refs)
+        self.assertEqual(len(self.api.commits), 1)
+        self.api.protected = True
+        receipt = ledger.consume(self.api, self.launch)
+        self.api.protected = False
+        with self.assertRaisesRegex(ValueError, "protection is not active"):
+            ledger.verify(self.api, self.launch, receipt)
+
+    def test_effective_rules_must_include_all_pinned_protections(self):
+        github = ledger.GitHubLedger("synthetic")
+        active = [{"type": rule, "ruleset_id": ledger.RULESET_ID}
+                  for rule in sorted(ledger.PROTECTION_RULES)]
+        foreign = [rule | {"ruleset_id": 1} for rule in active]
+        for rules in ([], active[:-1], foreign):
+            with self.subTest(rules=rules), patch.object(github, "request", return_value=rules):
+                with self.assertRaisesRegex(ValueError, "protection is not active"):
+                    github.require_protection(self.launch.ref)
+        with patch.object(github, "request", return_value=active) as request:
+            github.require_protection(self.launch.ref)
+            request.assert_called_once_with(
+                "GET", "/rules/branches/perf-gate-04-stage3-consumed%2F" + self.sha, 200)
 
     def test_runner_stops_before_plan_when_receipt_verification_fails(self):
         tag = ledger.PREFIX+self.sha

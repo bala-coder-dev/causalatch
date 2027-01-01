@@ -47,6 +47,20 @@ jobs:
               https://api.github.com/repos/bala-coder-dev/causalatch/actions/artifacts/17951951078/zip
           printf '%s  %s\n' '84f294a89be1266f507312f1659d0ef1f06550f3d099a76d4da8a61401f3ff7a' "$archive" |
             sha256sum --check --strict
+      - name: Verify effective ledger protection with the read-only token
+        if: runner.os == 'Linux'
+        env:
+          PYTHONPATH: deploy
+          LAUNCH_LEDGER_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from perf_gate_04_launch_ledger import GitHubLedger, LEDGER, RULESET_ID
+          api = GitHubLedger(os.environ["LAUNCH_LEDGER_TOKEN"])
+          for suffix in ("a" * 40, "nested/" + "b" * 40):
+              api.require_protection(LEDGER + suffix)
+          print(f"Ruleset {RULESET_ID}: deletion, update, and force-update protections are effective")
+          PY
       - name: Run all Stage 3 regression suites
         env:
           PYTHONPATH: deploy
