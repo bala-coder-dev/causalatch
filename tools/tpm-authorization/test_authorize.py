@@ -12,6 +12,7 @@ from unittest.mock import patch
 import rfc8785
 
 import authorize as auth
+import cng
 from cng import CNGError, PlatformKey, PROVIDER
 
 
@@ -83,7 +84,30 @@ class PlatformAuthorization(unittest.TestCase):
             with PlatformKey() as key:
                 self.assertEqual(key.number(key.key, "Export Policy"), 0)
                 self.assertEqual(key.impl_type & 1, 1)
-                self.assertEqual(key.number(key.key, "Key Type") & 0x20, 0)
+                self.assertEqual(key.number(key.key, "Key Type"), 0)
+
+    def test_zero_key_type_opens_current_user_key_with_silent_flag_only(self):
+        api = cng.native()
+        with (patch("cng.native", return_value=api),
+              patch.object(api, "NCryptOpenKey", wraps=api.NCryptOpenKey) as open_key):
+            with PlatformKey() as key:
+                self.assertEqual(key.number(key.key, "Key Type"), 0x00)
+            open_key.assert_called_once()
+            self.assertEqual(open_key.call_args.args[3:], (0, 0x40))
+
+    def test_nonzero_key_type_is_rejected_before_public_key_access(self):
+        original = PlatformKey.number
+        for indicator in (0x01, 0x20, 0x80000000):
+            def read_property(key, handle, name):
+                return indicator if name == "Key Type" else original(key, handle, name)
+
+            with (self.subTest(indicator=indicator),
+                  patch.object(PlatformKey, "number", read_property),
+                  patch.object(PlatformKey, "read_public_key") as read_public):
+                with self.assertRaisesRegex(CNGError, "expected a current-user"):
+                    with PlatformKey():
+                        self.fail("machine or unknown key scope was accepted")
+                read_public.assert_not_called()
 
     def test_missing_actual_cng_key_rejected(self):
         with self.assertRaisesRegex(CNGError, "open current-user key failed"):

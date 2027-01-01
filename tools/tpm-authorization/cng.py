@@ -64,7 +64,9 @@ class PlatformKey:
             self.export_policy = self.number(self.key, "Export Policy")
             if self.export_policy != 0:
                 raise CNGError("CNG key export policy must be zero")
-            if self.number(self.key, "Key Type") & 0x20 or self.number(self.key, "Length") != 256:
+            # The Platform KSP can report a machine key as 0x01. Accept only
+            # the unambiguous current-user value, independent of open flags.
+            if self.number(self.key, "Key Type") != 0 or self.number(self.key, "Length") != 256:
                 raise CNGError("expected a current-user 256-bit key")
             if self.property(self.key, "Name").decode("utf-16-le").rstrip("\0") != self.name:
                 raise CNGError("CNG returned a different key name")
