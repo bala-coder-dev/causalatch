@@ -18,6 +18,14 @@ jobs:
     outputs:
       receipt: ${{ steps.claim.outputs.receipt }}
     steps:
+      - name: Verify the published implementation tip before loading repository code
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = bala-coder-dev/causalatch
+          test "$GITHUB_REF" = "refs/tags/perf-gate-04-stage3-launch-$GITHUB_SHA"
+          tip=$(git ls-remote --exit-code https://github.com/bala-coder-dev/causalatch.git \
+            refs/heads/experiment/perf-gate-04-stage3-campaign-impl | cut -f1)
+          test "$tip" = "$GITHUB_SHA"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
@@ -102,15 +110,18 @@ jobs:
           test -n "$PERF_GATE_04_SEED"
           python3 deploy/perf_gate_04_stage3_runner.py run --seed "$PERF_GATE_04_SEED" --scratch "$RUNNER_TEMP" --preflight "$EVIDENCE/preflight.json" --evidence "$EVIDENCE/final" --window-seconds 300
       - name: Hash evidence
+        id: seal
         if: always()
         run: |
-          if [ -d "$EVIDENCE" ]; then
-            PYTHONPATH=deploy python3 -c 'from pathlib import Path; import os; from perf_gate_04_stage3_runner import make_manifest,verify_manifest; p=Path(os.environ["EVIDENCE"]); make_manifest(p); print(verify_manifest(p))'
+          if [ -n "$EVIDENCE" ]; then
+            python3 deploy/perf_gate_04_stage3_runner.py seal-evidence --scratch "$RUNNER_TEMP" --evidence "$EVIDENCE"
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+        if: always() && steps.seal.outputs.verified == 'true'
         with:
           name: perf-gate-04-stage3-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/perf-gate-04-stage3/
-          if-no-files-found: warn
+          if-no-files-found: error
+          include-hidden-files: true
           retention-days: 1

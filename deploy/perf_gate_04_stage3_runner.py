@@ -58,13 +58,24 @@ class Scratch:
             if any(mount!=root and mount.is_relative_to(root) for root in roots):
                 raise ValueError(f"scratch mount changed: unexpected nested mount at {mount}")
 
+    @property
+    def go_cache(self):
+        return self.root / "stage3-go-cache"
+
     @contextmanager
     def temporary_environment(self, evidence):
         self.check(evidence)
         self.check(self.root)
         temporary=self.check(tempfile.mkdtemp(prefix="stage3-tmp-",dir=self.root))
+        for path in (self.go_cache, self.go_cache/"build", self.go_cache/"modules"):
+            if path.is_symlink():
+                raise ValueError("Go cache directory cannot be a symlink")
+            self.check(path).mkdir(mode=0o700,exist_ok=True)
+            self.check(path)
+        self.check_submounts(self.go_cache)
         env=dict(os.environ,TMPDIR=str(temporary),TMP=str(temporary),TEMP=str(temporary),
-                 GOTMPDIR=str(temporary))
+                 GOTMPDIR=str(temporary),GOCACHE=str(self.go_cache/"build"),
+                 GOMODCACHE=str(self.go_cache/"modules"))
         # This root belongs to the disposable runner. Leave it in place on failure
         # so a changed mount is never recursively cleaned by this supervisor.
         yield temporary,env
@@ -182,9 +193,9 @@ def stop_collector(child,clock,sleeper):
         child.wait()
 
 def guard_storage(scratch,evidence,temporary):
-    for path in (scratch.root,evidence,evidence/"collection",temporary):
+    for path in (scratch.root,evidence,evidence/"collection",temporary,scratch.go_cache):
         scratch.check(path)
-    scratch.check_submounts(evidence,temporary)
+    scratch.check_submounts(evidence,temporary,scratch.go_cache)
     if shutil.disk_usage(scratch.root).free<MIN_FREE:
         raise RuntimeError("scratch free space below 1 GiB")
     if os.statvfs(scratch.root).f_favail==0:
@@ -233,6 +244,8 @@ def run_collector(command,evidence,scratch,timeout=DEADLINE,popen=subprocess.Pop
                     errors.append(f"process cleanup: {cleanup_error}")
                 status=child.returncode
         finally:
+            if failure is None and interrupted:
+                failure=RuntimeError(f"collector supervisor interrupted by signal {interrupted[0]}")
             receipt={"exit_code":status,"elapsed_seconds":time.monotonic()-start,
                      "abort_reason":f"{type(failure).__name__}: {failure}" if failure else None,
                      "cleanup_errors":errors,
@@ -246,30 +259,54 @@ def run_collector(command,evidence,scratch,timeout=DEADLINE,popen=subprocess.Pop
                 print(f"Could not preserve supervisor receipt: {exc}",file=sys.stderr)
                 if failure is None:
                     raise
+    if failure is None and interrupted:
+        failure=RuntimeError(f"collector supervisor interrupted by signal {interrupted[0]}")
     if failure is not None:
         for error in errors:
             failure.add_note(error)
         raise failure
     return receipt
 
+def evidence_files(root):
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"invalid evidence file type: {path}")
+        if path.is_file() and path != root/"SHA256SUMS":
+            yield path
+
+
 def make_manifest(root):
     root=Path(root); rows=[]
-    for p in sorted(x for x in root.rglob("*") if x.is_file() and x.name!="SHA256SUMS"):
+    for p in evidence_files(root):
         rows.append(f"{sha256(p)}  {p.relative_to(root).as_posix()}")
-    (root/"SHA256SUMS").write_text("\n".join(rows)+"\n")
+    with (root/"SHA256SUMS").open("x",encoding="utf-8") as manifest:
+        manifest.write("\n".join(rows)+"\n")
     return len(rows)
 
 def verify_manifest(root):
     root=Path(root); seen=set()
-    for line in (root/"SHA256SUMS").read_text().splitlines():
+    actual={p.relative_to(root).as_posix() for p in evidence_files(root)}
+    for line in (root/"SHA256SUMS").read_text(encoding="utf-8").splitlines():
         digest,rel=line.split("  ",1); p=Path(rel)
-        if len(digest)!=64 or p.is_absolute() or ".." in p.parts or rel in seen:
+        if not re.fullmatch(r"[0-9a-f]{64}",digest) or p.is_absolute() or ".." in p.parts or rel in seen:
             raise ValueError("invalid manifest entry")
         seen.add(rel)
-        if not (root/p).is_file() or sha256(root/p)!=digest: raise ValueError("evidence hash mismatch")
-    actual={p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.name!="SHA256SUMS"}
+        if rel not in actual or sha256(root/p)!=digest: raise ValueError("evidence hash mismatch")
     if actual!=seen: raise ValueError("manifest does not cover evidence exactly")
     return len(seen)
+
+def seal_evidence(scratch,evidence):
+    if Path(evidence).is_symlink():
+        raise ValueError("evidence directory cannot be a symlink")
+    evidence=scratch.check(evidence)
+    scratch.check_submounts(evidence)
+    scratch.verify_preflight(evidence/"preflight.json")
+    make_manifest(evidence)
+    count=verify_manifest(evidence)
+    scratch.check_submounts(evidence)
+    scratch.verify_preflight(evidence/"preflight.json")
+    return count
+
 
 def compile_only(scratch,evidence):
     from perf_shadow import inventory, prepare_builds, revisions, write_json
@@ -278,14 +315,14 @@ def compile_only(scratch,evidence):
     if revisions(manifest)!={"A":os.environ["BASELINE"],"B":os.environ["CANDIDATE"]}:
         raise ValueError("frozen revision mismatch")
     with scratch.temporary_environment(evidence) as (temporary,env):
-        scratch.check_submounts(evidence,temporary)
+        scratch.check_submounts(evidence,temporary,scratch.go_cache)
         builds,trees,binaries=prepare_builds(manifest,temporary,evidence,env)
         for path in (*trees.values(),*binaries.values()):
             scratch.check(path)
         if shutil.disk_usage(temporary).free<4*GIB:
             raise ValueError("insufficient scratch headroom after both builds")
         scratch.check(evidence)
-        scratch.check_submounts(evidence,temporary)
+        scratch.check_submounts(evidence,temporary,scratch.go_cache)
         write_json(evidence/"compile-only-builds.json",builds)
 
 def main():
@@ -294,6 +331,8 @@ def main():
     pf.add_argument("--scratch",required=True); pf.add_argument("--evidence",required=True)
     build=sub.add_parser("compile-only")
     build.add_argument("--scratch",required=True); build.add_argument("--evidence",required=True)
+    seal=sub.add_parser("seal-evidence")
+    seal.add_argument("--scratch",required=True); seal.add_argument("--evidence",required=True)
     run=sub.add_parser("run"); run.add_argument("--seed",type=int,required=True)
     run.add_argument("--scratch",required=True); run.add_argument("--evidence",required=True)
     run.add_argument("--preflight",required=True)
@@ -311,9 +350,12 @@ def main():
             scratch.verify_preflight(evidence/"preflight.json")
             compile_only(scratch,evidence)
             print("Both revisions compiled; no benchmark binary executed."); return 0
+        if a.cmd=="seal-evidence":
+            print(f"Verified {seal_evidence(Scratch(a.scratch),a.evidence)} evidence files."); return 0
         launch=Launch.from_env(os.environ)
         ledger_token=os.environ.pop("LAUNCH_LEDGER_TOKEN","")
         marker=verify(GitHubLedger(ledger_token),launch,os.environ.get("LAUNCH_LEDGER_RECEIPT",""))
+        os.environ.pop("PERF_GATE_04_SEED",None)
         if not 0<=a.seed<2**64: raise ValueError("seed outside uint64")
         scratch=Scratch(a.scratch)
         scratch.verify_preflight(a.preflight)

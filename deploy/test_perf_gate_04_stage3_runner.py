@@ -53,6 +53,20 @@ class Manifest(unittest.TestCase):
             (p/"SHA256SUMS").write_text(f"{h}  a\n{h}  a\n")
             with self.assertRaisesRegex(ValueError,"invalid"): r.verify_manifest(p)
 
+    def test_outer_manifest_covers_nested_manifest_and_cannot_be_overwritten(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            final=root/"final"
+            final.mkdir()
+            (final/"report.json").write_text("{}")
+            r.make_manifest(final)
+            self.assertEqual(r.make_manifest(root),2)
+            with self.assertRaises(FileExistsError):
+                r.make_manifest(root)
+            (final/"SHA256SUMS").write_text("tampered\n")
+            with self.assertRaisesRegex(ValueError,"hash mismatch"):
+                r.verify_manifest(root)
+
 class Pressure(unittest.TestCase):
     def test_negative_counter_rejected(self):
         a=(1,[1]*8,{"cpu":{"some":0,"full":0},"io":{"some":2,"full":0},"memory":{"some":0,"full":0}})
@@ -75,7 +89,8 @@ class ScratchOwnership(unittest.TestCase):
         self.mount={"id":10,"fstype":"ext4"}
 
     def test_temporary_paths_and_child_environment_use_the_same_mount(self):
-        with patch.object(r,"mount_identity",return_value=self.mount) as lookup:
+        with (patch.object(r,"mount_identity",return_value=self.mount) as lookup,
+              patch.object(r,"mount_points",return_value=())):
             scratch=r.Scratch(self.root)
             with scratch.temporary_environment(self.root/"evidence") as (temporary,env):
                 self.assertEqual(temporary.parent,self.root)
@@ -83,6 +98,35 @@ class ScratchOwnership(unittest.TestCase):
                 self.assertIn(temporary, [call.args[0] for call in lookup.call_args_list])
                 for variable in ("TMPDIR","TMP","TEMP","GOTMPDIR"):
                     self.assertEqual(env[variable],str(temporary))
+                self.assertEqual(Path(env["GOCACHE"]),scratch.go_cache/"build")
+                self.assertEqual(Path(env["GOMODCACHE"]),scratch.go_cache/"modules")
+
+    def test_cache_mount_is_checked_before_using_it(self):
+        def inspect(path):
+            if path == self.root/"stage3-go-cache":
+                return {"id":11,"fstype":"ext4"}
+            return self.mount
+        (self.root/"stage3-go-cache").mkdir()
+        with patch.object(r,"mount_identity",side_effect=inspect):
+            with self.assertRaisesRegex(ValueError,"scratch mount changed"):
+                with r.Scratch(self.root).temporary_environment(self.root/"evidence"):
+                    self.fail("unverified Go cache was exposed")
+
+    def test_evidence_seal_rejects_changed_and_nested_mounts(self):
+        evidence=self.root/"evidence"
+        evidence.mkdir()
+        receipt=evidence/"preflight.json"
+        receipt.write_text(json.dumps({"scratch":str(self.root),"mount":self.mount}))
+        for mount,nested in (({"id":11,"fstype":"ext4"},()),(self.mount,(evidence/"final",))):
+            with (self.subTest(mount=mount,nested=nested),
+                  patch.object(r,"mount_identity",return_value=mount),
+                  patch.object(r,"mount_points",return_value=nested)):
+                with self.assertRaisesRegex(ValueError,"mount"):
+                    r.seal_evidence(r.Scratch(self.root),evidence)
+                self.assertFalse((evidence/"SHA256SUMS").exists())
+        with (patch.object(r,"mount_identity",return_value=self.mount),
+              patch.object(r,"mount_points",return_value=())):
+            self.assertEqual(r.seal_evidence(r.Scratch(self.root),evidence),1)
 
     def test_temporary_directory_on_another_mount_is_rejected(self):
         def inspect(path):
@@ -287,6 +331,10 @@ class CollectorLifecycle(unittest.TestCase):
         self.on_spawn=lambda:self.nested_mounts.append(self.temporary/"build"/"A")
         self.failure("unexpected nested mount",ValueError)
 
+    def test_nested_mount_below_go_cache_terminates_group(self):
+        self.on_spawn=lambda:self.nested_mounts.append(self.scratch.go_cache/"modules")
+        self.failure("unexpected nested mount",ValueError)
+
     def test_changed_root_mount_terminates_without_writing_unverified_receipt(self):
         self.on_spawn=lambda:setattr(self,"mount",{"id":11,"fstype":"ext4"})
         with patch("sys.stderr"):
@@ -311,6 +359,15 @@ class CollectorLifecycle(unittest.TestCase):
         self.assertIsNone(receipt["abort_reason"])
         self.assertEqual(self.signals,[])
         self.assertEqual(self.child.wait_calls,[None])
+
+    def test_signal_arriving_as_collector_exits_aborts(self):
+        def finished_group(_pid, _signum):
+            signal.raise_signal(signal.SIGTERM)
+            return False
+        self.child.returncode=0
+        self.group_running=False
+        with patch.object(r,"signal_group",side_effect=finished_group):
+            self.failure("interrupted by signal")
 
 
 @unittest.skipUnless(sys.platform=="linux","uses actual Linux process groups and /proc")
