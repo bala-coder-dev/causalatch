@@ -26,9 +26,20 @@ Use standard ubuntu-24.04 x64. Require 2 effective CPUs, 8 GiB total RAM,
 6 GiB available RAM, 8 GiB free scratch and 100,000 free inodes. Scratch
 must be ext4 or xfs. Three idle five-second intervals enforce CPU busy <=20%,
 steal <=2%, I/O wait <=5%, full I/O pressure <=5%, and full memory pressure
-<=1%. The supervisor records mount identity and aborts on mount changes,
-less than 1 GiB free scratch, cgroup OOM changes, or the 270-minute collector
-deadline. Partial stdout/stderr is retained; samples are never retried.
+<=1%. Compile-only verification and collection check the recorded mount ID,
+device, target, filesystem and options. Both use a private temporary root on
+that mount and pass it to Python and Go through TMPDIR, TMP, TEMP and GOTMPDIR.
+Evidence and collection paths must stay under the monitored root. The
+supervisor aborts on a changed or nested mount, less than 1 GiB free scratch,
+inode exhaustion, a cgroup OOM counter change, or the 270-minute deadline.
+
+On failure or interruption the supervisor signals the collector group with
+SIGTERM, allows up to ten seconds, then sends SIGKILL to a surviving group and
+reaps the collector. It retains partial stdout and stderr and writes a failure
+receipt if the evidence mount is still verifiable. Temporary scratch on the
+disposable VM is left available for inspection. No sample is retried.
+Guest checks are periodic. VM loss or a SIGKILL sent to the supervisor itself
+can prevent cleanup or evidence publication.
 
 ## Method
 
