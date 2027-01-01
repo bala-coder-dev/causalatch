@@ -4,10 +4,12 @@
 
 This branch contains orchestration only. Reports remain production_qualification=false.
 No launch tag is created by implementation. Campaign execution requires a
-separate approval and a one-use tag named
-perf-gate-04-stage3-launch-<full-commit-sha>. The tag must point to that
-exact commit and the workflow must be attempt 1. Branch pushes and reruns
-cannot start collection.
+separate approval and a tag named perf-gate-04-stage3-launch-<full-commit-sha>.
+The tag must point to the current implementation-branch HEAD and the workflow
+must be attempt 1. Branch pushes and workflow reruns cannot start collection.
+GitHub does not provide a persistent consumed-tag marker in this workflow;
+deleting and recreating a tag could trigger another run. Treat tag creation as
+a controlled operator action and do not delete or recreate a launch tag.
 
 ## Frozen inputs
 

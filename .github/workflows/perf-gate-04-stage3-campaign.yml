@@ -50,6 +50,7 @@ jobs:
           test "$(git rev-parse refs/remotes/origin/experiment/perf-gate-04-inventory)" = "$STAGE1"
           test "$(git rev-parse refs/remotes/origin/experiment/perf-gate-04-statistics)" = "$STAGE2"
           test "$(git rev-parse refs/remotes/origin/phase-9/production-readiness)" = "$CANDIDATE"
+          test "$(git rev-parse refs/remotes/origin/experiment/perf-gate-04-stage3-campaign-impl)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$STAGE1" "$STAGE2"
           git merge-base --is-ancestor "$STAGE2" HEAD
           git cat-file -e "$BASELINE^{commit}"
