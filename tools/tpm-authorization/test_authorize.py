@@ -1,0 +1,211 @@
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import rfc8785
+
+import authorize as auth
+from cng import CNGError, PlatformKey, PROVIDER
+
+
+class InputTests(unittest.TestCase):
+    def test_duplicate_members_and_nonfinite_values(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                auth.parse(raw)
+
+    def test_paths_reject_escape_and_windows_case_alias(self):
+        for paths in (["../fixture"], ["C:/file"], ["A/x", "a/X"], ["file."]):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                auth.validate_paths(paths)
+
+    def test_wrong_provider_rejected_before_opening_any_provider(self):
+        with patch("cng.native") as native:
+            with self.assertRaisesRegex(CNGError, "not the Microsoft Platform"):
+                PlatformKey(provider="Microsoft Software Key Storage Provider")
+            native.assert_not_called()
+
+    def test_missing_platform_provider_fails_closed(self):
+        with patch("cng.native", side_effect=CNGError("Platform KSP unavailable")):
+            with self.assertRaisesRegex(CNGError, "unavailable"):
+                with PlatformKey():
+                    self.fail("unexpected signing fallback")
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows and the provisioned test key")
+class PlatformAuthorization(unittest.TestCase):
+    now = 1700000000
+
+    @classmethod
+    def setUpClass(cls):
+        # Missing hardware or key is a test failure on the intended Windows host.
+        with PlatformKey() as key:
+            cls.public = key.public_key
+            cls.fingerprint = auth.public_identity(cls.public)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.ledger = self.root / "replay.sqlite"
+        auth.initialize_ledger(self.ledger)
+        for path in ("workflow.yml", "benchmark.json", "fixture.txt"):
+            (self.root / path).write_bytes(f"synthetic {path}\n".encode())
+        self.spec = {"repository": auth.REPOSITORY, "commit": "1" * 40, "workflow": "workflow.yml",
+                     "benchmark_config": "benchmark.json", "fixtures": ["fixture.txt"]}
+        self.target = auth.binding(self.spec, self.root)
+
+    def signed(self, target=None, lifetime=300):
+        with PlatformKey() as key:
+            return auth.sign(self.target if target is None else target, key, self.now, lifetime)
+
+    def verify(self, raw, expected=None, now=None):
+        return auth.verify(raw, self.target if expected is None else expected, self.public,
+                           self.fingerprint, self.ledger, lambda: self.now if now is None else now)
+
+    def test_valid_signature_verified_independently_after_reopening_key(self):
+        raw = self.signed()
+        with PlatformKey() as key:
+            self.assertEqual(auth.public_identity(key.public_key), self.fingerprint)
+        report = self.verify(raw)
+        self.assertEqual(report["status"], "accepted")
+        self.assertEqual(report["public_key_sha256"], self.fingerprint)
+
+    def test_cng_reports_zero_export_policy_after_reopen(self):
+        for _ in range(2):
+            with PlatformKey() as key:
+                self.assertEqual(key.number(key.key, "Export Policy"), 0)
+                self.assertEqual(key.impl_type & 1, 1)
+                self.assertEqual(key.number(key.key, "Key Type") & 0x20, 0)
+
+    def test_missing_actual_cng_key_rejected(self):
+        with self.assertRaisesRegex(CNGError, "open current-user key failed"):
+            with PlatformKey("CausaLatch-Synthetic-Intentionally-Nonexistent-Key-7d18dd"):
+                self.fail("unexpected key")
+
+    def test_unsupported_platform_implementation_rejected(self):
+        with patch.object(PlatformKey, "number", return_value=2):
+            with self.assertRaisesRegex(CNGError, "unsupported hardware provider"):
+                with PlatformKey(provider=PROVIDER):
+                    self.fail("unexpected signing fallback")
+
+    def test_nonzero_export_policy_rejected(self):
+        original = PlatformKey.number
+
+        def read_property(key, handle, name):
+            return 1 if name == "Export Policy" else original(key, handle, name)
+
+        with patch.object(PlatformKey, "number", read_property):
+            with self.assertRaisesRegex(CNGError, "export policy must be zero"):
+                with PlatformKey():
+                    self.fail("export-enabled key reached the signing interface")
+
+    def test_modified_commit_rejected(self):
+        raw = self.signed()
+        changed = auth.binding(self.spec | {"commit": "2" * 40}, self.root)
+        with self.assertRaisesRegex(ValueError, "inputs mismatch"):
+            self.verify(raw, changed)
+        self.assertEqual(self.verify(raw)["status"], "accepted")
+
+    def test_modified_workflow_fixture_and_benchmark_hash_rejected(self):
+        raw = self.signed()
+        for name in ("workflow.yml", "fixture.txt", "benchmark.json"):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"modified")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "inputs mismatch"):
+                self.verify(raw, auth.binding(self.spec, self.root))
+            path.write_bytes(original)
+
+    def test_invalid_signature_and_altered_signed_commit_rejected(self):
+        original = auth.parse(self.signed())
+        for mode in ("signature", "commit"):
+            envelope = deepcopy(original)
+            if mode == "signature":
+                signature = envelope["signature"]
+                envelope["signature"] = ("A" if signature[0] != "A" else "B") + signature[1:]
+            else:
+                envelope["manifest"]["inputs"]["commit"] = "2" * 40
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "invalid signature"):
+                self.verify(rfc8785.dumps(envelope))
+
+    def test_wrong_trusted_fingerprint_rejected(self):
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            auth.verify(self.signed(), self.target, self.public, "0" * 64, self.ledger, lambda: self.now)
+
+    def test_noncanonical_valid_json_rejected(self):
+        raw = self.signed()
+        with self.assertRaisesRegex(ValueError, "non-canonical"):
+            self.verify(raw + b"\n")
+
+    def test_expiry_boundary_and_future_issuance(self):
+        raw = self.signed(lifetime=3)
+        with self.assertRaisesRegex(ValueError, "expired or not yet valid"):
+            self.verify(raw, now=self.now + 3)
+        with self.assertRaisesRegex(ValueError, "expired or not yet valid"):
+            self.verify(raw, now=self.now - 1)
+        self.assertEqual(self.verify(raw, now=self.now + 2)["status"], "accepted")
+
+    def test_reused_nonce_rejected_for_same_or_different_inputs(self):
+        other = self.target | {"commit": "3" * 40}
+        with patch("authorize.secrets.token_hex", return_value="c" * 64):
+            first, second = self.signed(), self.signed(other)
+        self.verify(first)
+        with self.assertRaisesRegex(ValueError, "reused nonce"):
+            self.verify(first)
+        with self.assertRaisesRegex(ValueError, "reused nonce"):
+            self.verify(second, other)
+
+    def test_duplicate_authorization_rejected_with_fresh_nonce(self):
+        first, second = self.signed(), self.signed()
+        self.assertNotEqual(auth.parse(first)["manifest"]["nonce"], auth.parse(second)["manifest"]["nonce"])
+        self.verify(first)
+        with self.assertRaisesRegex(ValueError, "duplicate authorization inputs"):
+            self.verify(second)
+
+    def test_concurrent_consumers_have_one_winner(self):
+        raw = self.signed()
+
+        def attempt(_):
+            try:
+                return self.verify(raw)["status"]
+            except ValueError as error:
+                return str(error)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(attempt, range(4)))
+        self.assertCountEqual(results, ["accepted", *(["reused nonce"] * 3)])
+
+    def test_missing_and_invalid_ledger_fail_closed(self):
+        raw = self.signed()
+        self.ledger = self.root / "missing.sqlite"
+        with self.assertRaises(sqlite3.Error):
+            self.verify(raw)
+        self.assertFalse(self.ledger.exists())
+        self.ledger.write_bytes(b"synthetic corruption")
+        with self.assertRaises(sqlite3.Error):
+            self.verify(raw)
+        self.assertEqual(self.ledger.read_bytes(), b"synthetic corruption")
+
+    def test_cli_emits_machine_readable_rejection(self):
+        spec = self.root / "spec.json"
+        spec.write_text(json.dumps(self.spec))
+        public = self.root / "public.pem"
+        raw = self.root / "invalid.json"
+        auth.write_new(raw, b"{}")
+        with (patch("sys.argv", ["authorize.py", "inspect-key", "--public-key", str(public)]),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            self.assertEqual(auth.main(), 0)
+        args = ["authorize.py", "verify", "--spec", str(spec), "--root", str(self.root),
+                "--ledger", str(self.ledger), "--public-key", str(public),
+                "--fingerprint", self.fingerprint, "--authorization", str(raw)]
+        with patch("sys.argv", args), patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(auth.main(), 1)
+            self.assertEqual(json.loads(output.getvalue())["status"], "rejected")
