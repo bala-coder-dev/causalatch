@@ -1,0 +1,68 @@
+name: PERF-GATE-04 Stage 3 PR integration
+
+on:
+  pull_request:
+    branches: [experiment/perf-gate-04-stage3-campaign-impl]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the PR merge result
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = "$PR_BASE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+          printf 'integration=%s\nbase=%s\nhead=%s\n' "$GITHUB_SHA" "$PR_BASE_SHA" "$PR_HEAD_SHA"
+      - name: Retrieve the pinned historical replay input
+        env:
+          ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          archive=data/perf-gate-01/bench-final.zip
+          test ! -e "$archive"
+          mkdir -p "$(dirname "$archive")"
+          printf 'header = "Authorization: Bearer %s"\n' "$ARTIFACT_TOKEN" |
+            curl -fsSL --max-time 90 --config - --output "$archive" \
+              https://api.github.com/repos/bala-coder-dev/causalatch/actions/artifacts/17951951078/zip
+          printf '%s  %s\n' '84f294a89be1266f507312f1659d0ef1f06550f3d099a76d4da8a61401f3ff7a' "$archive" |
+            sha256sum --check --strict
+      - name: Run all Stage 3 regression suites
+        env:
+          PYTHONPATH: deploy
+        run: |
+          python_cmd=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; fi
+          {
+            "$python_cmd" --version
+            "$python_cmd" -B -m unittest deploy/test_perf_gate_04_stage3_runner.py -v
+            "$python_cmd" -B -m unittest discover -s deploy -p 'test_perf_shadow*.py' -v
+            "$python_cmd" -B -m unittest deploy/test_perf_gate_04_launch_ledger.py -v
+          } 2>&1 | tee stage3-pr-tests.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: stage3-pr-tests-${{ matrix.runner }}
+          path: stage3-pr-tests.log
+          retention-days: 1
+          if-no-files-found: warn
