@@ -7,9 +7,22 @@ No launch tag is created by implementation. Campaign execution requires a
 separate approval and a tag named perf-gate-04-stage3-launch-<full-commit-sha>.
 The tag must point to the current implementation-branch HEAD and the workflow
 must be attempt 1. Branch pushes and workflow reruns cannot start collection.
-GitHub does not provide a persistent consumed-tag marker in this workflow;
-deleting and recreating a tag could trigger another run. Treat tag creation as
-a controlled operator action and do not delete or recreate a launch tag.
+
+Before the campaign job, a short admission job checks the tag and implementation
+tip and atomically creates `refs/heads/perf-gate-04-stage3-consumed/<commit>`.
+The marker points to an audit commit with the original tree and launch commit
+as parent. Its message identifies the repository, tag, workflow run and
+attempt. The marker survives deletion and recreation of the launch tag.
+Only admission has `contents: write`. The campaign has `contents: read` and
+verifies the exact audit commit and run identity from GitHub before planning.
+The ledger token is removed from the environment before subprocesses start.
+
+A duplicate, denied write, missing receipt or ambiguous response blocks the
+campaign. Once the ref is created, a failed or cancelled run still consumes
+that launch identity. Do not delete or rewrite ledger refs. They are durable
+repository state, and administrators with ref-deletion privileges are trusted
+to preserve them. Workflow concurrency serializes runs; the create-only
+repository ref enforces exclusion even if two admission attempts contend.
 
 ## Frozen inputs
 

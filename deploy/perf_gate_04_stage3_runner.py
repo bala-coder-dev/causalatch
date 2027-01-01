@@ -3,17 +3,12 @@ import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfil
 from contextlib import contextmanager
 from pathlib import Path
 
+from perf_gate_04_launch_ledger import GitHubLedger, Launch, PREFIX, launch_authorized, verify
+
 GIB=1024**3
-PREFIX="perf-gate-04-stage3-launch-"
 MIN_FREE=GIB
 DEADLINE=270*60
 GRACE=10
-
-def launch_authorized(env):
-    sha=env.get("GITHUB_SHA","")
-    tag=env.get("GITHUB_REF_NAME","")
-    return (env.get("GITHUB_REF","")=="refs/tags/"+tag and tag==PREFIX+sha
-            and len(sha)==40 and env.get("GITHUB_RUN_ATTEMPT")=="1")
 
 def sha256(path):
     h=hashlib.sha256()
@@ -316,11 +311,15 @@ def main():
             scratch.verify_preflight(evidence/"preflight.json")
             compile_only(scratch,evidence)
             print("Both revisions compiled; no benchmark binary executed."); return 0
-        if not launch_authorized(os.environ): raise ValueError("campaign launch gate rejected")
+        launch=Launch.from_env(os.environ)
+        ledger_token=os.environ.pop("LAUNCH_LEDGER_TOKEN","")
+        marker=verify(GitHubLedger(ledger_token),launch,os.environ.get("LAUNCH_LEDGER_RECEIPT",""))
         if not 0<=a.seed<2**64: raise ValueError("seed outside uint64")
         scratch=Scratch(a.scratch)
         scratch.verify_preflight(a.preflight)
         root=scratch.check(a.evidence); root.mkdir(parents=True,exist_ok=False)
+        (root/"launch-consumption.json").write_text(json.dumps(
+            launch.evidence() | {"ref":launch.ref,"receipt":marker},indent=2,sort_keys=True)+"\n")
         preflight(scratch,root)
         with scratch.temporary_environment(root) as (temporary,env):
             plan=root/"plan.json"
