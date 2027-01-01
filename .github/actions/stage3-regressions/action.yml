@@ -1,0 +1,58 @@
+name: Stage 3 regressions with preserved history
+description: Verify the pinned historical archive and run all three Stage 3 test suites.
+inputs:
+  artifact-token:
+    description: GitHub token with Actions read permission
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify the archive and run all Stage 3 regression suites
+      shell: bash
+      env:
+        ARTIFACT_TOKEN: ${{ inputs.artifact-token }}
+        ARCHIVE_SHA256: 84f294a89be1266f507312f1659d0ef1f06550f3d099a76d4da8a61401f3ff7a
+        PYTHONPATH: deploy
+      run: |
+        set -euo pipefail
+        python_cmd=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; fi
+        {
+          archive=data/perf-gate-01/bench-final.zip
+          test ! -e "$archive"
+          mkdir -p "$(dirname "$archive")"
+          printf 'header = "Authorization: Bearer %s"\n' "$ARTIFACT_TOKEN" |
+            curl -fsSL --max-time 90 --config - --output "$archive" \
+              https://api.github.com/repos/bala-coder-dev/causalatch/actions/artifacts/17951951078/zip
+          unset ARTIFACT_TOKEN
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive" | sha256sum --check --strict
+          "$python_cmd" --version
+          "$python_cmd" -B -m unittest deploy/test_perf_gate_04_stage3_runner.py -v
+          "$python_cmd" -B - <<'PY'
+        import hashlib
+        import os
+        from pathlib import Path
+        import unittest
+
+        import perf_shadow
+        import test_perf_shadow_history as history_tests
+
+        workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        cwd = Path.cwd().resolve()
+        archive = history_tests.ARCHIVE.resolve()
+        print(f"cwd={cwd}\nperf_shadow.ROOT={perf_shadow.ROOT}\nhistory.ARCHIVE={archive}", flush=True)
+        if cwd != workspace or perf_shadow.ROOT != workspace:
+            raise SystemExit(f"Expected checkout root: {workspace}")
+        if archive != workspace / "data/perf-gate-01/bench-final.zip" or not archive.is_file():
+            raise SystemExit("Historical archive is missing or outside the expected checkout path")
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        print(f"history.ARCHIVE sha256={digest}", flush=True)
+        if digest != os.environ["ARCHIVE_SHA256"]:
+            raise SystemExit("Historical archive SHA-256 mismatch")
+        if getattr(history_tests.PreservedHistoryTests, "__unittest_skip__", False):
+            raise SystemExit("Historical replay was skipped at test import")
+        unittest.main(module=None, argv=["unittest", "discover", "-s", "deploy", "-p", "test_perf_shadow*.py", "-v"])
+        PY
+          "$python_cmd" -B -m unittest deploy/test_perf_gate_04_launch_ledger.py -v
+        } 2>&1 | tee stage3-regressions.log

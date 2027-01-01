@@ -11,28 +11,25 @@ jobs:
   ubuntu-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Run synthetic Linux process-group and ledger tests
-        env:
-          PYTHONPATH: deploy
+      - name: Record Linux runner version
         run: |
-          set -euo pipefail
-          {
-            cat /etc/os-release
-            uname -r
-            python3 --version
-            python3 -B -m unittest deploy/test_perf_gate_04_stage3_runner.py -v
-            python3 -B -m unittest discover -s deploy -p 'test_perf_shadow*.py' -v
-            python3 -B -m unittest deploy/test_perf_gate_04_launch_ledger.py -v
-          } 2>&1 | tee "$RUNNER_TEMP/token-review-linux.log"
+          cat /etc/os-release
+          uname -r
+      - uses: ./.github/actions/stage3-regressions
+        with:
+          artifact-token: ${{ github.token }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: token-review-linux
-          path: ${{ runner.temp }}/token-review-linux.log
+          path: stage3-regressions.log
           retention-days: 1
           if-no-files-found: error
 
