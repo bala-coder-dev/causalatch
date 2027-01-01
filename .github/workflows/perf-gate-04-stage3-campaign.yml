@@ -76,7 +76,7 @@ jobs:
           git cat-file -e "$BASELINE^{commit}"
           git diff --name-only "$STAGE2" HEAD | while IFS= read -r path; do
             case "$path" in
-              .github/workflows/perf-gate-04-stage3-diagnostic.yml|.github/workflows/perf-gate-04-stage3-campaign.yml|.github/workflows/perf-gate-04-stage3-token-review.yml|deploy/perf_gate_04_stage3_runner.py|deploy/perf_gate_04_launch_ledger.py|deploy/test_perf_gate_04_stage3_runner.py|deploy/test_perf_gate_04_launch_ledger.py|PERF_GATE_04_STAGE3.md) ;;
+              .github/workflows/perf-gate-04-stage3-diagnostic.yml|.github/workflows/perf-gate-04-stage3-campaign.yml|.github/workflows/perf-gate-04-stage3-token-review.yml|.github/workflows/perf-gate-04-stage3-pr.yml|deploy/perf_gate_04_stage3_runner.py|deploy/perf_gate_04_launch_ledger.py|deploy/test_perf_gate_04_stage3_runner.py|deploy/test_perf_gate_04_launch_ledger.py|PERF_GATE_04_STAGE3.md) ;;
               *) echo "Unexpected changed path: $path"; exit 1 ;;
             esac
           done
@@ -92,6 +92,7 @@ jobs:
           python3 -B deploy/perf_gate_04_stage3_runner.py compile-only --scratch "$RUNNER_TEMP" --evidence "$EVIDENCE"
           PYTHONPATH=deploy python3 -B -m unittest discover -s deploy -p 'test_perf_shadow*.py' -v
           PYTHONPATH=deploy python3 -B -m unittest deploy/test_perf_gate_04_stage3_runner.py -v
+          PYTHONPATH=deploy python3 -B -m unittest deploy/test_perf_gate_04_launch_ledger.py -v
       - name: Execute campaign
         env:
           PERF_GATE_04_SEED: ${{ secrets.PERF_GATE_04_SEED }}
