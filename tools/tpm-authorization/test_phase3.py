@@ -123,6 +123,29 @@ class Phase3Validation(unittest.TestCase):
             self.assertIs(report["execution_allowed"], False)
             self.assertEqual(json.loads(json.dumps(report)), report)
 
+    def test_policy_and_enrollments_are_immutable(self):
+        target, enrollments = deepcopy(self.target), dict(self.enrollments)
+        policy = Policy("offline-demo", "0000000000000001", "a-service", "w-service", target, enrollments)
+        for name in ("authority_id", "witness_id", "target_bytes", "target_hash", "operation_id", "enrollments", "context"):
+            with self.subTest(name=name), self.assertRaises(AttributeError):
+                setattr(policy, name, None)
+        for name in ("version", "journal_id", "epoch", "policy_hash"):
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                policy.context[name] = "changed"
+        with self.assertRaises(TypeError):
+            policy.enrollments[KEY_ID] = enrollments["a-key"]
+        for name in ("role", "principal", "public"):
+            with self.subTest(enrollment=name), self.assertRaises(AttributeError):
+                setattr(policy.enrollments[KEY_ID], name, None)
+        with self.assertRaisesRegex(ValueError, "already initialized"):
+            policy.__init__("offline-demo", "0000000000000002", "a-service", "w-service", target, enrollments)
+        target["workflow"]["sha256"] = "0" * 64
+        enrollments.clear()
+        self.assertEqual(policy.context, self.authority_policy.context)
+        self.assertEqual(policy.target_bytes, self.authority_policy.target_bytes)
+        self.assertEqual(policy.enrollments, self.authority_policy.enrollments)
+        self.assertEqual(self.check_authority(policy=policy)["status"], "validated")
+
     def test_modified_manifest(self):
         request = wire.decode(self.request)
         request["body"]["target"]["commit"] = "2" * 40

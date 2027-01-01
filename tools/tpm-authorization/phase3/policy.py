@@ -7,26 +7,39 @@ import rfc8785
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from authorize import hex_string, public_identity, require
-from .wire import identifier, object_hash, timestamp, validate_target, verify_envelope
+from .wire import decode, identifier, object_hash, timestamp, validate_target, verify_envelope
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Enrollment:
     role: str
     principal: str
     public: ec.EllipticCurvePublicKey
 
 
+@dataclass(frozen=True, slots=True, init=False)
 class Policy:
+    authority_id: str
+    witness_id: str
+    enrollments: MappingProxyType
+    target_bytes: bytes
+    target_hash: str
+    operation_id: str
+    context: MappingProxyType
+
     def __init__(self, journal_id, epoch, authority_id, witness_id, target, enrollments):
+        require(not hasattr(self, "context"), "policy is already initialized")
         require(all(identifier(value) for value in (journal_id, authority_id, witness_id))
                 and authority_id != witness_id, "invalid local policy identities")
         require(hex_string(epoch, 16) and int(epoch, 16) > 0, "invalid local policy epoch")
+        target_bytes = rfc8785.dumps(target)
+        target = decode(target_bytes)
         validate_target(target)
+        enrollments = dict(enrollments)
         pins = {}
         roles = {}
         for key_id, enrollment in enrollments.items():
-            require(identifier(key_id) and identifier(enrollment.principal)
+            require(type(enrollment) is Enrollment and identifier(key_id) and identifier(enrollment.principal)
                     and enrollment.role in ("authority", "client", "operator"), "invalid enrollment")
             require(enrollment.principal not in roles or roles[enrollment.principal] == enrollment.role,
                     "principal enrolled for conflicting roles")
@@ -36,15 +49,16 @@ class Policy:
         require(len({pin["spki_sha256"] for pin in pins.values()}) == len(pins), "duplicate enrolled public key")
         require(roles.get(authority_id) == "authority" and witness_id not in roles,
                 "invalid service role enrollment")
-        self.authority_id, self.witness_id = authority_id, witness_id
-        self.enrollments = MappingProxyType(dict(enrollments))
-        self.target_bytes = rfc8785.dumps(target)
-        self.target_hash = object_hash("target", target).hex()
-        self.operation_id = object_hash("operation", {"journal_id": journal_id, "target": target}).hex()
         descriptor = {"journal_id": journal_id, "epoch": epoch, "authority_id": authority_id,
                       "witness_id": witness_id, "target": target, "enrollments": pins}
-        self.context = MappingProxyType({"version": 1, "journal_id": journal_id, "epoch": epoch,
-                                         "policy_hash": object_hash("policy", descriptor).hex()})
+        object.__setattr__(self, "authority_id", authority_id)
+        object.__setattr__(self, "witness_id", witness_id)
+        object.__setattr__(self, "enrollments", MappingProxyType(enrollments))
+        object.__setattr__(self, "target_bytes", target_bytes)
+        object.__setattr__(self, "target_hash", object_hash("target", target).hex())
+        object.__setattr__(self, "operation_id", object_hash("operation", {"journal_id": journal_id, "target": target}).hex())
+        object.__setattr__(self, "context", MappingProxyType({"version": 1, "journal_id": journal_id, "epoch": epoch,
+                                                             "policy_hash": object_hash("policy", descriptor).hex()}))
 
 
 @dataclass(frozen=True)
