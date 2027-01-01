@@ -36,3 +36,5 @@ python -B -m unittest discover -s tools/tpm-authorization -v
 ```
 
 The complete suite runs the 30 Phase 2 tests and all Phase 3 tests. See [SECURITY_TEST_REPORT.md](SECURITY_TEST_REPORT.md) for the recorded run and threat model.
+
+Milestone 2 adds a separate local Witness journal and journal-backed receipts. The Milestone 1 validation reports retain their original semantics. See [MILESTONE2.md](MILESTONE2.md) for the storage contract, crash recovery, and rollback limits.
