@@ -1,0 +1,46 @@
+# Phase 2 security review
+
+Reviewed baseline `1baf4e55f32d10ed1540970281f6c4a4fc7e46c3`. The prototype remains local and uses the existing current-user test key. The sign and verify paths have no dependency on GitHub, repository dispatch, or benchmark execution.
+
+## Windows verification
+
+The baseline passed 22 tests. The final suite retained those 22 and added eight, for 30 passed and zero skipped. The new coverage includes a file changing during hashing, unexpected ledger schema, process exit across the commit boundary, stale-ledger restoration, repository and workflow-path mismatches, malformed or ambiguous manifests, invalid signature encodings, and a non-P-256 public key. A separate CLI run reopened the existing key, reported export policy `0` and implementation flags `0x1`, signed synthetic inputs, verified in a fresh process and rejected a second verification as `reused nonce`. The public SPKI fingerprint matched `8fa2bb70a9c8f35e4d6346fa3060f2b1381fa79f9f100bcbe6696647cd735347`.
+
+## Findings and corrections
+
+| Finding | Severity | Evidence and correction |
+| --- | --- | --- |
+| Altered ledger schema could suppress insertion | High, fixed for unexpected schemas | A disposable ledger with the expected application ID and an unexpected trigger returned success twice with zero rows recorded. Verification now requires the exact Phase 1 schema inside `BEGIN IMMEDIATE`, disables use of untrusted SQLite schema features, and requires the insert to affect exactly one row. The rejection precedes any replay-state write. This is structural verification. A well-formed older ledger still looks valid to this check. |
+| Input change during hashing could escape detection | Medium, fixed for observed changes | A synthetic fixture changed during a hash call and the baseline returned its earlier digest. The corrected implementation compares path and open-file identity, size, and modification time before and after hashing. It rechecks path containment and excludes symlinks and junctions. These checks detect the reproduced change. They do not establish a filesystem snapshot, prevent an adversary with write access from restoring metadata, or protect a later consumer of the path. |
+| Public-key pin provenance is external | High, open trust assumption | A verifier that obtains both PEM and fingerprint from a compromised distributor has no independent trust anchor. Replacing only the PEM or pin is rejected. The local caller chooses the pin and owns its integrity. |
+| Ledger replacement or rollback | High, open trust assumption | A privileged writer can restore a valid pre-consumption ledger and reuse an unexpired manifest. The Windows characterization test demonstrates this on a disposable file. Schema validation, SQLite transaction durability, and TPM signing provide no rollback resistance. |
+| Stolen unconsumed authorization can be presented first | Medium, open protocol limit | An attacker who can submit a still-valid manifest alongside its expected context can race a legitimate verifier. The ledger accepts at most one consumer against the same intact database and does not authenticate the presenting user. |
+
+## Reviewed controls
+
+The verifier parses UTF-8 with duplicate-member rejection, requires byte-for-byte RFC 8785 canonical form, and allowlists envelope and manifest fields. The signed purpose separates this protocol from other uses of the key. It enforces P-256 with SHA-256, canonical unpadded base64url for the fixed 64-byte signature, a fixed key ID, and an independently supplied SPKI fingerprint. The repository, full commit, workflow identity including its relative path, benchmark configuration, and fixtures are compared against independently computed inputs. The verifier checks `issued_at <= now < expires_at` under the replay write transaction and enforces the 600-second maximum lifetime. The expected checkout and fixture inventory remain trusted inputs. [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)
+
+One SQLite transaction checks both uniqueness constraints and commits consumption before a successful report. Concurrent consumers serialize. The process-exit test terminates a child before SQLite commit and verifies the authorization remains usable. A second child commits and exits, after which a fresh verification rejects the nonce. These are process-exit tests on Windows. Filesystem power-loss recovery was not independently tested. Use a local filesystem with working SQLite locking and durability semantics. Protect the database, its parent directory, and its journal from untrusted writers. Preserve the journal with the database during recovery. [SQLite atomic commit assumptions](https://www.sqlite.org/atomiccommit.html)
+
+The signer continues to open only Microsoft Platform Crypto Provider with silent current-user flags. It requires zero key type and export policy, hardware implementation flags without the disallowed software or virtual-isolation bits, and a P-256 public blob. The verifier uses the pinned public key without opening a CNG provider. No private-key export, alternate provider, TPM reset, or key deletion path exists in this prototype. Local flags and policy do not establish hardware attestation or absolute private-key non-exportability. [Microsoft CNG key properties](https://learn.microsoft.com/en-us/windows/win32/seccng/key-storage-property-identifiers)
+
+## Attacker assessment
+
+| Attacker | Severity | Practical attack path and boundary |
+| --- | --- | --- |
+| Malicious local user | High if granted trust-file or ledger write access | Modifying the ledger schema is now rejected. Well-formed replacement and direct row deletion remain possible for a writer. Place the ledger, expected specification, pin, and runner script under separate account or ACL control. An account that merely submits files receives signature and input validation. |
+| Compromised Windows signing account | High | Malware or an operator in that account may invoke CNG to sign without extracting the key. Silent opening is compatible with this local prototype and supplies no independent human approval. Suspend acceptance of that fingerprint after account compromise. |
+| Administrator-level attacker | High | An administrator can alter the executable, trust inputs, ledger, or wall clock. None of those controls provide isolation from administrative compromise. |
+| Compromised GitHub repository workflow | High if a future integration hands it trust inputs or authority | There is no workflow call path now. A future workflow that selects its own trusted fingerprint, expected source, or replay receipt could substitute the authority. Keep those decisions outside the tagged workflow. |
+| Malicious or replaced benchmark fixtures | Medium | Changing bytes or paths before verification fails binding. An observed change during hashing also fails. Changes after checks can reach a future consumer unless it uses verified immutable copies or holds an equivalent snapshot. |
+| Stolen authorization manifest | Medium | An unexpired manifest is a bearer artifact, so a first presenter can consume it. Short expiry limits the window. Keep signed manifests private until the intended verifier receives them. |
+| Replayed authorization | High if state is replaceable | The same nonce and freshly signed duplicate inputs are rejected against an intact ledger. Restoring an older valid state can permit replay. Moving the wall clock back can revive an otherwise expired and unconsumed artifact. |
+| Compromised trusted-key distribution | High | Replacing both the trust pin and the matching PEM upstream can enroll a different authority. An embedded fingerprint in a manifest or a fingerprint printed next to the downloaded PEM is insufficient as a trust root. |
+
+## Proposed rotation and recovery
+
+This procedure is a design for a future provisioning tool. The Phase 2 prototype retains its fixed test-key ID.
+
+1. Enroll a distinct key identifier for each new generation. Capture its public SPKI and fingerprint on a trusted signing host, then confirm the fingerprint over a separately authenticated channel. An independent reviewer records and approves the key ID, fingerprint, scope, and activation time in the verifier's trust configuration. Restrict write access to that configuration independently of the repository, input artifacts, and PEM distribution.
+2. Stage the next public key and verify its pin before activation. Quiesce signing during cutover, retire the old verification pin, and keep the same intact replay ledger so changing the key cannot reauthorize already-consumed inputs. Disable old-key acceptance immediately after suspected compromise. Record who approved the change and at what time. Do not trust a manifest or a key-distribution bundle to authorize its own pin update.
+3. If the key is lost, leave the ledger intact and enroll a newly named key through the same independent process. If the ledger is lost or its freshness is uncertain, suspend authorization. An ordinary backup alone cannot prove freshness. Resume only with independently verified consumption history or a separately approved recovery design that rejects prior authorizations and accounts for prior consumed inputs. A new key by itself does not reconstruct that history. Do not reset or delete the Phase 1 test key as part of recovery testing.

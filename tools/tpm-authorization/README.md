@@ -10,6 +10,8 @@ The manifest binds the protocol purpose, key ID, public-key fingerprint, CSPRNG 
 
 The signed envelope must itself be RFC 8785 canonical UTF-8 without a trailing newline. Duplicate members, unknown envelope and manifest fields, and invalid signature encodings are rejected. The default lifetime is five minutes and the maximum is ten minutes. Each successful verification consumes both its nonce and the input-map digest in an atomic SQLite transaction. A newly signed manifest for the same inputs is also rejected by that ledger. Rejected signatures and mismatched inputs do not consume a nonce. Keep one existing ledger for all checks in a trust domain. Never initialize a replacement to recover a lost ledger.
 
+Phase 2 validates the expected ledger schema in the consume transaction and checks each input for changes while it is being hashed. See the [Phase 2 security review](PHASE2_SECURITY_REVIEW.md) for trust-pin provisioning, proposed rotation and recovery, and the limits of local replay protection.
+
 ## Local reproduction
 
 Run from `D:\CausaLatch` with Python 3.12 on Windows as the user who owns the existing key. These commands create an isolated environment and synthetic files in `%TEMP%`.

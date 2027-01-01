@@ -1,15 +1,21 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import rfc8785
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import x25519
 
 import authorize as auth
 import cng
@@ -26,6 +32,23 @@ class InputTests(unittest.TestCase):
         for paths in (["../fixture"], ["C:/file"], ["A/x", "a/X"], ["file."]):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 auth.validate_paths(paths)
+
+    def test_fixture_changed_during_hashing_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = root / "fixture.txt"
+            fixture.write_bytes(b"original")
+            original_hash = hashlib.file_digest
+
+            def during_hash(stream, algorithm):
+                digest = original_hash(stream, algorithm)
+                fixture.write_bytes(b"changed fixture contents")
+                return digest
+
+            with patch("authorize.hashlib.file_digest", side_effect=during_hash):
+                with self.assertRaisesRegex(ValueError, "changed during hashing"):
+                    auth.file_digest(root, "fixture.txt")
+            self.assertEqual(auth.file_digest(root, "fixture.txt"), hashlib.sha256(fixture.read_bytes()).hexdigest())
 
     def test_wrong_provider_rejected_before_opening_any_provider(self):
         with patch("cng.native") as native:
@@ -138,6 +161,16 @@ class PlatformAuthorization(unittest.TestCase):
             self.verify(raw, changed)
         self.assertEqual(self.verify(raw)["status"], "accepted")
 
+    def test_wrong_repository_and_same_workflow_bytes_at_other_path_rejected(self):
+        raw = self.signed()
+        (self.root / "other.yml").write_bytes((self.root / "workflow.yml").read_bytes())
+        with self.assertRaisesRegex(ValueError, "invalid repository or commit"):
+            auth.binding(self.spec | {"repository": "untrusted/causalatch"}, self.root)
+        other = auth.binding(self.spec | {"workflow": "other.yml"}, self.root)
+        with self.assertRaisesRegex(ValueError, "inputs mismatch"):
+            self.verify(raw, other)
+        self.assertEqual(self.verify(raw)["status"], "accepted")
+
     def test_modified_workflow_fixture_and_benchmark_hash_rejected(self):
         raw = self.signed()
         for name in ("workflow.yml", "fixture.txt", "benchmark.json"):
@@ -164,10 +197,39 @@ class PlatformAuthorization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
             auth.verify(self.signed(), self.target, self.public, "0" * 64, self.ledger, lambda: self.now)
 
+    def test_wrong_public_key_algorithm_rejected_even_with_matching_fingerprint(self):
+        other = x25519.X25519PublicKey.from_public_bytes(b"\x42" * 32)
+        der = other.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        with self.assertRaisesRegex(ValueError, "trusted key must be ECDSA P-256"):
+            auth.verify(self.signed(), self.target, other, hashlib.sha256(der).hexdigest(),
+                        self.ledger, lambda: self.now)
+
     def test_noncanonical_valid_json_rejected(self):
         raw = self.signed()
         with self.assertRaisesRegex(ValueError, "non-canonical"):
             self.verify(raw + b"\n")
+
+    def test_truncated_ambiguous_and_unknown_manifest_fields_do_not_consume(self):
+        raw = self.signed()
+        envelope = auth.parse(raw)
+        extra = {**envelope, "manifest": {**envelope["manifest"], "algorithm": "P-384"}}
+        for malformed in (raw[:-1], raw.replace(b'"commit":', b'"co\\u006dmit":"extra","commit":', 1),
+                          rfc8785.dumps(extra), b"\xff" + raw):
+            with self.subTest(malformed=malformed[:25]), self.assertRaises(ValueError):
+                self.verify(malformed)
+        self.assertEqual(self.verify(raw)["status"], "accepted")
+
+    def test_invalid_signature_encodings_do_not_consume(self):
+        raw = self.signed()
+        envelope = auth.parse(raw)
+        signature = envelope["signature"]
+        # The final base64url character has four zero padding bits for 64 bytes.
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        alias = signature[:-1] + alphabet[alphabet.index(signature[-1]) + 1]
+        for invalid in (signature[:-1], signature + "=", alias):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "signature encoding"):
+                self.verify(rfc8785.dumps(envelope | {"signature": invalid}))
+        self.assertEqual(self.verify(raw)["status"], "accepted")
 
     def test_expiry_boundary_and_future_issuance(self):
         raw = self.signed(lifetime=3)
@@ -217,6 +279,57 @@ class PlatformAuthorization(unittest.TestCase):
         with self.assertRaises(sqlite3.Error):
             self.verify(raw)
         self.assertEqual(self.ledger.read_bytes(), b"synthetic corruption")
+
+    def test_altered_schema_fails_closed_before_replay_consumption(self):
+        raw = self.signed()
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            db.execute("CREATE TRIGGER synthetic_no_insert BEFORE INSERT ON consumed BEGIN SELECT RAISE(IGNORE); END")
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "unexpected replay ledger schema"):
+                self.verify(raw)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            self.assertEqual(db.execute("SELECT count(*) FROM consumed").fetchone(), (0,))
+            db.execute("DROP TRIGGER synthetic_no_insert")
+        self.assertEqual(self.verify(raw)["status"], "accepted")
+
+    def test_process_exit_before_and_after_sqlite_commit(self):
+        raw = self.signed()
+        manifest = auth.parse(raw)["manifest"]
+        payload = json.dumps([str(self.ledger), manifest, auth.digest_json(manifest), self.now])
+        script = """
+import json, os, sys
+from pathlib import Path
+import authorize as auth
+path, manifest, digest, now = json.loads(sys.argv[1])
+if sys.argv[2] == 'before':
+    connect = auth.sqlite3.connect
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        def on_sql(statement):
+            if statement == 'COMMIT':
+                os._exit(91)
+        db.set_trace_callback(on_sql)
+        return db
+    auth.sqlite3.connect = traced
+auth.consume(Path(path), manifest, digest, lambda: now)
+os._exit(92)
+"""
+        for boundary, expected_exit in (("before", 91), ("after", 92)):
+            result = subprocess.run([sys.executable, "-B", "-c", script, payload, boundary],
+                                    cwd=Path(__file__).resolve().parent, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, expected_exit, result.stderr.decode(errors="replace"))
+        with self.assertRaisesRegex(ValueError, "reused nonce"):
+            self.verify(raw)
+
+    def test_older_valid_ledger_snapshot_characterizes_rollback_limit(self):
+        raw = self.signed()
+        older_snapshot = self.ledger.read_bytes()
+        self.assertEqual(self.verify(raw)["status"], "accepted")
+        with self.assertRaisesRegex(ValueError, "reused nonce"):
+            self.verify(raw)
+        # A privileged owner can restore an entire valid earlier database.
+        self.ledger.write_bytes(older_snapshot)
+        self.assertEqual(self.verify(raw)["status"], "accepted")
 
     def test_cli_emits_machine_readable_rejection(self):
         spec = self.root / "spec.json"

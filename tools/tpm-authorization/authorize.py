@@ -4,10 +4,12 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import time
 
@@ -24,6 +26,8 @@ DOMAIN = PURPOSE.encode("ascii") + b"\0"
 MAX_JSON = 65536
 MAX_AGE = 600
 LEDGER_ID = 0x434C5431
+LEDGER_SCHEMA = ("CREATE TABLE consumed (nonce TEXT NOT NULL PRIMARY KEY, "
+                 "inputs_sha256 TEXT NOT NULL UNIQUE, authorization_sha256 TEXT NOT NULL) STRICT")
 PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*")
 
 
@@ -79,14 +83,32 @@ def validate_paths(paths):
     require(len({p.lower() for p in paths}) == len(paths), "duplicate input path")
 
 
-def file_digest(root, name):
+def input_path(root, name):
     path = root
     for part in name.split("/"):
         path = path / part
         require(not path.is_symlink() and not path.is_junction(), "input contains a symlink or junction")
     require(path.resolve(strict=True).is_relative_to(root) and path.is_file(), "input escaped the root")
+    return path
+
+
+def file_state(info):
+    # Windows can report different ctime semantics for path stat and fstat.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def file_digest(root, name):
+    path = input_path(root, name)
+    before = file_state(path.stat())
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        opened = os.fstat(stream.fileno())
+        require(stat.S_ISREG(opened.st_mode) and file_state(opened) == before,
+                "authorization input changed before hashing")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(file_state(os.fstat(stream.fileno())) == before
+                and file_state(input_path(root, name).stat()) == before,
+                "authorization input changed during hashing")
+    return digest
 
 
 def binding(spec, root):
@@ -131,8 +153,7 @@ def initialize_ledger(path):
         with db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(f"PRAGMA application_id={LEDGER_ID}")
-            db.execute("CREATE TABLE consumed (nonce TEXT NOT NULL PRIMARY KEY, "
-                       "inputs_sha256 TEXT NOT NULL UNIQUE, authorization_sha256 TEXT NOT NULL) STRICT")
+            db.execute(LEDGER_SCHEMA)
     finally:
         db.close()
 
@@ -141,16 +162,20 @@ def consume(path, manifest, authorization_sha, clock):
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
     try:
         db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA trusted_schema=OFF")
         with db:
             db.execute("BEGIN IMMEDIATE")
             require(db.execute("PRAGMA application_id").fetchone() == (LEDGER_ID,), "invalid replay ledger")
+            schema = db.execute("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL").fetchall()
+            require(schema == [("table", "consumed", LEDGER_SCHEMA)], "unexpected replay ledger schema")
             require(manifest["issued_at"] <= clock() < manifest["expires_at"], "expired or not yet valid")
             if db.execute("SELECT 1 FROM consumed WHERE nonce=?", (manifest["nonce"],)).fetchone():
                 raise ValueError("reused nonce")
             if db.execute("SELECT 1 FROM consumed WHERE inputs_sha256=?", (manifest["inputs_sha256"],)).fetchone():
                 raise ValueError("duplicate authorization inputs")
-            db.execute("INSERT INTO consumed VALUES (?, ?, ?)",
-                       (manifest["nonce"], manifest["inputs_sha256"], authorization_sha))
+            inserted = db.execute("INSERT INTO consumed VALUES (?, ?, ?)",
+                                  (manifest["nonce"], manifest["inputs_sha256"], authorization_sha))
+            require(inserted.rowcount == 1, "replay ledger did not record consumption")
     finally:
         db.close()
 
