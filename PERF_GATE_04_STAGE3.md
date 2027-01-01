@@ -1,0 +1,48 @@
+# PERF-GATE-04 Stage 3 — controlled Linux shadow campaign
+
+## Safety boundary
+
+This branch contains orchestration only. Reports remain production_qualification=false.
+No launch tag is created by implementation. Campaign execution requires a
+separate approval and a one-use tag named
+perf-gate-04-stage3-launch-<full-commit-sha>. The tag must point to that
+exact commit and the workflow must be attempt 1. Branch pushes and reruns
+cannot start collection.
+
+## Frozen inputs
+
+- Stage 1: 6610053b49e86257cb8a3921b8ddeff4580f8f25
+- Stage 2: 8d135b27382e53fa779297c1c99be64ee1a6ce28
+- SEC-3 baseline: 5033c6f3066d959596cbc702d62ed6feb90b372e
+- Candidate: e2ed18a7f07036e0ca1832d9b27b0126138d523a
+- Go: 1.27.5 linux/amd64
+- Inventory SHA-256: a7c84a08f90669fa91714031aaedf1ffb444d779d1b737d55ad9ffd4a59ddb93
+
+## Runner guards
+
+Use standard ubuntu-24.04 x64. Require 2 effective CPUs, 8 GiB total RAM,
+6 GiB available RAM, 8 GiB free scratch and 100,000 free inodes. Scratch
+must be ext4 or xfs. Three idle five-second intervals enforce CPU busy <=20%,
+steal <=2%, I/O wait <=5%, full I/O pressure <=5%, and full memory pressure
+<=1%. The supervisor records mount identity and aborts on mount changes,
+less than 1 GiB free scratch, cgroup OOM changes, or the 270-minute collector
+deadline. Partial stdout/stderr is retained; samples are never retried.
+
+## Method
+
+The unchanged Stage 2 collector and evaluator own the 24-window schedule,
+warm-up exclusion, 48 measured AB/BA pairs, all 60 metrics (28 allocation,
+32 timing), 10,000 seeded whole-window bootstrap draws, and inclusive 10%
+ceiling. JSON is written first and Markdown rendered from it. All outputs
+remain shadow evidence, not production qualification. The checkpoint
+benchmark validates read-only state and does not measure checkpoint file
+publication, rename, or durable sync.
+
+## Local tests
+
+Run:
+PYTHONPATH=deploy python3 -B -m unittest deploy/test_perf_gate_04_stage3_runner.py -v
+PYTHONPATH=deploy python3 -B -m unittest discover -s deploy -p 'test_perf_shadow*.py' -v
+
+Tests use synthetic fixtures and do not invoke planner or collector. No
+campaign workflow is started during implementation.
